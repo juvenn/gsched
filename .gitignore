@@ -1,0 +1,14 @@
+# Binaries
+/bin/
+/gsched
+*.exe
+*.test
+
+# Coverage & profiles
+*.out
+coverage.html
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/

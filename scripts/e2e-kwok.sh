@@ -45,11 +45,16 @@ kubectl apply -f manifests/kwok/nodes.yaml
 kubectl wait --for=condition=Ready node --all --timeout=30s
 
 echo "==> Starting gsched against KWOK cluster..."
+RUNTIME_CONFIG="${STATE_DIR}/${CLUSTER_NAME}-scheduler-config.yaml"
+{
+  cat config/scheduler-config.yaml
+  echo "clientConnection:"
+  echo "  kubeconfig: ${PWD}/${KUBECONFIG_PATH}"
+} > "${RUNTIME_CONFIG}"
+
 ./bin/gsched \
-  --config=config/scheduler-config.yaml \
-  --kubeconfig="${KUBECONFIG_PATH}" \
-  --authentication-kubeconfig="${KUBECONFIG_PATH}" \
-  --authorization-kubeconfig="${KUBECONFIG_PATH}" \
+  --config="${RUNTIME_CONFIG}" \
+  --secure-port=0 \
   --v=3 >"${SCHEDULER_LOG}" 2>&1 &
 SCHEDULER_PID=$!
 sleep 2

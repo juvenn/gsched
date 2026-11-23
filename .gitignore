@@ -4,6 +4,9 @@
 *.exe
 *.test
 
+# Local KWOK runtime state (kubeconfig, logs)
+/.local/
+
 # Coverage & profiles
 *.out
 coverage.html

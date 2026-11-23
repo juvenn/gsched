@@ -1,0 +1,175 @@
+# Simulated heterogeneous GPU cluster + 1 CPU-only node for KWOK functional testing.
+apiVersion: v1
+kind: Node
+metadata:
+  name: gpu-t4-spot-1
+  annotations:
+    kwok.x-k8s.io/node: fake
+    gsched.io/cost-per-gpu-hour: "0.15"
+  labels:
+    type: kwok
+    gsched.io/gpu-model: "T4"
+    gsched.io/gpu-vram-gb: "16"
+    gsched.io/interconnect: "pcie"
+    gsched.io/pricing-tier: "spot"
+status:
+  allocatable:
+    cpu: "16"
+    memory: 64Gi
+    pods: "110"
+    nvidia.com/gpu: "2"
+  capacity:
+    cpu: "16"
+    memory: 64Gi
+    pods: "110"
+    nvidia.com/gpu: "2"
+  phase: Running
+---
+apiVersion: v1
+kind: Node
+metadata:
+  name: gpu-l4-spot-1
+  annotations:
+    kwok.x-k8s.io/node: fake
+    gsched.io/cost-per-gpu-hour: "0.28"
+  labels:
+    type: kwok
+    gsched.io/gpu-model: "L4"
+    gsched.io/gpu-vram-gb: "24"
+    gsched.io/interconnect: "pcie"
+    gsched.io/pricing-tier: "spot"
+status:
+  allocatable:
+    cpu: "32"
+    memory: 128Gi
+    pods: "110"
+    nvidia.com/gpu: "4"
+  capacity:
+    cpu: "32"
+    memory: 128Gi
+    pods: "110"
+    nvidia.com/gpu: "4"
+  phase: Running
+---
+apiVersion: v1
+kind: Node
+metadata:
+  name: gpu-l4-od-1
+  annotations:
+    kwok.x-k8s.io/node: fake
+    gsched.io/cost-per-gpu-hour: "0.70"
+  labels:
+    type: kwok
+    gsched.io/gpu-model: "L4"
+    gsched.io/gpu-vram-gb: "24"
+    gsched.io/interconnect: "pcie"
+    gsched.io/pricing-tier: "on-demand"
+status:
+  allocatable:
+    cpu: "32"
+    memory: 128Gi
+    pods: "110"
+    nvidia.com/gpu: "4"
+  capacity:
+    cpu: "32"
+    memory: 128Gi
+    pods: "110"
+    nvidia.com/gpu: "4"
+  phase: Running
+---
+apiVersion: v1
+kind: Node
+metadata:
+  name: gpu-a100-res-1
+  annotations:
+    kwok.x-k8s.io/node: fake
+    gsched.io/cost-per-gpu-hour: "1.60"
+  labels:
+    type: kwok
+    gsched.io/gpu-model: "A100"
+    gsched.io/gpu-vram-gb: "40"
+    gsched.io/interconnect: "nvlink"
+    gsched.io/pricing-tier: "reserved"
+status:
+  allocatable:
+    cpu: "48"
+    memory: 320Gi
+    pods: "110"
+    nvidia.com/gpu: "4"
+  capacity:
+    cpu: "48"
+    memory: 320Gi
+    pods: "110"
+    nvidia.com/gpu: "4"
+  phase: Running
+---
+apiVersion: v1
+kind: Node
+metadata:
+  name: gpu-a100-od-1
+  annotations:
+    kwok.x-k8s.io/node: fake
+    gsched.io/cost-per-gpu-hour: "2.80"
+  labels:
+    type: kwok
+    gsched.io/gpu-model: "A100"
+    gsched.io/gpu-vram-gb: "80"
+    gsched.io/interconnect: "nvlink"
+    gsched.io/pricing-tier: "on-demand"
+status:
+  allocatable:
+    cpu: "96"
+    memory: 640Gi
+    pods: "110"
+    nvidia.com/gpu: "8"
+  capacity:
+    cpu: "96"
+    memory: 640Gi
+    pods: "110"
+    nvidia.com/gpu: "8"
+  phase: Running
+---
+apiVersion: v1
+kind: Node
+metadata:
+  name: gpu-h100-od-1
+  annotations:
+    kwok.x-k8s.io/node: fake
+    gsched.io/cost-per-gpu-hour: "3.90"
+  labels:
+    type: kwok
+    gsched.io/gpu-model: "H100"
+    gsched.io/gpu-vram-gb: "80"
+    gsched.io/interconnect: "nvswitch"
+    gsched.io/pricing-tier: "on-demand"
+status:
+  allocatable:
+    cpu: "128"
+    memory: 1024Gi
+    pods: "110"
+    nvidia.com/gpu: "8"
+  capacity:
+    cpu: "128"
+    memory: 1024Gi
+    pods: "110"
+    nvidia.com/gpu: "8"
+  phase: Running
+---
+apiVersion: v1
+kind: Node
+metadata:
+  name: cpu-node-1
+  annotations:
+    kwok.x-k8s.io/node: fake
+  labels:
+    type: kwok
+status:
+  allocatable:
+    cpu: "16"
+    memory: 64Gi
+    pods: "110"
+  capacity:
+    cpu: "16"
+    memory: 64Gi
+    pods: "110"
+  phase: Running

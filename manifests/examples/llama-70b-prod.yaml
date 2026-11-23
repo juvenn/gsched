@@ -1,0 +1,28 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llama-70b-prod
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: llama-70b-prod
+  template:
+    metadata:
+      labels:
+        app: llama-70b-prod
+      annotations:
+        gsched.io/min-vram-gb: "80"
+        gsched.io/topology: "nvlink"
+        gsched.io/spot-policy: "forbidden"
+        gsched.io/cost-profile: "performance"
+    spec:
+      schedulerName: gsched
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:latest
+          resources:
+            limits:
+              nvidia.com/gpu: "4"
+            requests:
+              nvidia.com/gpu: "4"

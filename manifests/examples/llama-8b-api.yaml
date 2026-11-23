@@ -1,0 +1,28 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llama-8b-api
+spec:
+  replicas: 5
+  selector:
+    matchLabels:
+      app: llama-8b-api
+  template:
+    metadata:
+      labels:
+        app: llama-8b-api
+      annotations:
+        gsched.io/min-vram-gb: "24"
+        gsched.io/topology: "any"
+        gsched.io/spot-policy: "preferred"
+        gsched.io/cost-profile: "cheapest"
+    spec:
+      schedulerName: gsched
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:latest
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+            requests:
+              nvidia.com/gpu: "1"

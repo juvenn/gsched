@@ -101,8 +101,8 @@ Depends on whether the pod is single-GPU or multi-GPU:
 
 - **Multi-GPU pod (`requestedGPUs >= 2`):** Reward high-bandwidth interconnects:
   - `nvswitch`: `100`
-  - `nvlink`: `80`
-  - `pcie`: `30`
+  - `nvlink`: `70`
+  - `pcie`: `20`
 - **Single-GPU pod (`requestedGPUs == 1`):** Protect high-end multi-GPU NVLink/NVSwitch nodes from fragmentation:
   - `pcie`: `100`
   - `nvlink`: `40` (or `20` if node has `>= 8` total GPUs)

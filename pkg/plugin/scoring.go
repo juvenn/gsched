@@ -114,3 +114,41 @@ func combineScore(w scoreWeights, cost, topo, binPack, tier float64) int64 {
 	total := w.cost*cost + w.topology*topo + w.binPack*binPack + w.pricingTier*tier
 	return int64(math.Round(clampScore(total)))
 }
+
+// NodeScoreInput describes a candidate node for offline/rebalancer scoring using GPUScheduler's exact formula.
+type NodeScoreInput struct {
+	Name      string
+	GPU       *api.NodeGPUInfo
+	TotalGPUs int64
+	UsedGPUs  int64
+}
+
+// ScoreNodes computes GPUScheduler's normalized [0, 100] scores across a set of feasible candidate nodes.
+// Shared with the Phase 2 rebalancer so eviction planning matches scheduler placement and avoids ping-pong.
+func ScoreNodes(req *api.PodGPURequirements, candidates []NodeScoreInput) map[string]int64 {
+	out := make(map[string]int64, len(candidates))
+	if len(candidates) == 0 {
+		return out
+	}
+
+	minCost := math.Inf(1)
+	maxCost := math.Inf(-1)
+	for _, c := range candidates {
+		if c.GPU.CostPerGPUHour < minCost {
+			minCost = c.GPU.CostPerGPUHour
+		}
+		if c.GPU.CostPerGPUHour > maxCost {
+			maxCost = c.GPU.CostPerGPUHour
+		}
+	}
+
+	weights := weightsForProfile(req.CostProfile)
+	for _, c := range candidates {
+		cScore := costScore(c.GPU.CostPerGPUHour, minCost, maxCost)
+		tScore := topologyScore(req.RequestedGPUs, c.TotalGPUs, c.GPU.Interconnect)
+		bScore := binPackScore(c.UsedGPUs, req.RequestedGPUs, c.TotalGPUs)
+		pScore := pricingTierScore(req.SpotPolicy, c.GPU.PricingTier)
+		out[c.Name] = combineScore(weights, cScore, tScore, bScore, pScore)
+	}
+	return out
+}

@@ -128,41 +128,40 @@ func (pl *GPUScheduler) Filter(_ context.Context, state *framework.CycleState, _
 		return framework.NewStatus(framework.Unschedulable, err.Error())
 	}
 
-	req := cs.req
+	if ok, reason := MatchNode(cs.req, nodeGPU); !ok {
+		return framework.NewStatus(framework.Unschedulable, reason)
+	}
 
+	return framework.NewStatus(framework.Success)
+}
+
+// MatchNode checks whether a node's GPU metadata satisfies a pod's hard GPU requirements.
+// Shared between GPUScheduler.Filter and the Phase 2 rebalancer to guarantee consistent decisions.
+func MatchNode(req *api.PodGPURequirements, nodeGPU *api.NodeGPUInfo) (bool, string) {
 	if nodeGPU.VRAMGB < req.MinVRAMGB {
-		return framework.NewStatus(
-			framework.Unschedulable,
-			fmt.Sprintf("node GPU VRAM %dGB < required %dGB", nodeGPU.VRAMGB, req.MinVRAMGB),
-		)
+		return false, fmt.Sprintf("node GPU VRAM %dGB < required %dGB", nodeGPU.VRAMGB, req.MinVRAMGB)
 	}
 
 	if !req.AllowsModel(nodeGPU.Model) {
-		return framework.NewStatus(
-			framework.Unschedulable,
-			fmt.Sprintf("node GPU model %q not in allowed models", nodeGPU.Model),
-		)
+		return false, fmt.Sprintf("node GPU model %q not in allowed models", nodeGPU.Model)
 	}
 
 	if nodeGPU.Interconnect.Rank() < req.MinTopology.Rank() {
-		return framework.NewStatus(
-			framework.Unschedulable,
-			fmt.Sprintf("node interconnect %q does not meet required topology %q", nodeGPU.Interconnect, req.MinTopology),
-		)
+		return false, fmt.Sprintf("node interconnect %q does not meet required topology %q", nodeGPU.Interconnect, req.MinTopology)
 	}
 
 	switch req.SpotPolicy {
 	case api.SpotPolicyForbidden:
 		if nodeGPU.PricingTier == api.PricingTierSpot {
-			return framework.NewStatus(framework.Unschedulable, "spot nodes are forbidden by pod spot-policy")
+			return false, "spot nodes are forbidden by pod spot-policy"
 		}
 	case api.SpotPolicyRequired:
 		if nodeGPU.PricingTier != api.PricingTierSpot {
-			return framework.NewStatus(framework.Unschedulable, fmt.Sprintf("node pricing tier %q does not satisfy required spot-policy", nodeGPU.PricingTier))
+			return false, fmt.Sprintf("node pricing tier %q does not satisfy required spot-policy", nodeGPU.PricingTier)
 		}
 	}
 
-	return framework.NewStatus(framework.Success)
+	return true, ""
 }
 
 // PreScore skips Score and NormalizeScore for non-GPU pods.

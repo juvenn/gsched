@@ -16,6 +16,7 @@ const (
 	AnnotationTopology    = "gsched.io/topology"
 	AnnotationSpotPolicy  = "gsched.io/spot-policy"
 	AnnotationCostProfile = "gsched.io/cost-profile"
+	AnnotationRebalance   = "gsched.io/rebalance"
 
 	// Node labels and annotations describing hardware, topology, and pricing.
 	LabelGPUModel            = "gsched.io/gpu-model"
@@ -104,4 +105,17 @@ type NodeGPUInfo struct {
 	Interconnect   Topology
 	PricingTier    PricingTier
 	CostPerGPUHour float64
+}
+
+// RebalanceAllowed reports whether a Pod permits automated cost/defrag rebalancing.
+// Defaults to true unless the Pod explicitly sets gsched.io/rebalance: "false".
+func RebalanceAllowed(pod *v1.Pod) bool {
+	if pod == nil || len(pod.Annotations) == 0 {
+		return true
+	}
+	raw, ok := pod.Annotations[AnnotationRebalance]
+	if !ok {
+		return true
+	}
+	return !strings.EqualFold(strings.TrimSpace(raw), "false")
 }

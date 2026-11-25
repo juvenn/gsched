@@ -1,0 +1,377 @@
+package rebalancer
+
+import (
+	"fmt"
+	"sort"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	v1 "k8s.io/api/core/v1"
+
+	"gsched/pkg/api"
+	"gsched/pkg/plugin"
+)
+
+const (
+	ReasonCostSavings     = "cost-savings"
+	ReasonDefragmentation = "defragmentation"
+)
+
+// ClusterSnapshot is an immutable point-in-time view of cluster objects used by the planner.
+type ClusterSnapshot struct {
+	Nodes       []*v1.Node
+	Pods        []*v1.Pod
+	ReplicaSets []*appsv1.ReplicaSet
+}
+
+// EvictionCandidate describes a single Pod selected for safe rebalancing eviction.
+type EvictionCandidate struct {
+	Pod              *v1.Pod
+	ReplicaSetKey    string
+	FromNode         string
+	ToNode           string
+	Reason           string
+	HourlySavingsUSD float64
+	SavingsPercent   float64
+	RequestedGPUs    int64
+}
+
+type gpuNodeState struct {
+	node      *v1.Node
+	gpu       *api.NodeGPUInfo
+	totalGPUs int64
+	usedGPUs  int64
+}
+
+func (n *gpuNodeState) freeGPUs() int64 {
+	if n.totalGPUs <= n.usedGPUs {
+		return 0
+	}
+	return n.totalGPUs - n.usedGPUs
+}
+
+// Plan evaluates the cluster snapshot and returns an ordered list of safe eviction candidates
+// honoring rollout gates, cluster-scaled disruption budgets, per-ReplicaSet cooldowns, and virtual slot reservation.
+func Plan(now time.Time, cfg Config, snap ClusterSnapshot, lastEvicted map[string]time.Time) []EvictionCandidate {
+	if cfg.MaxEvictionsPercent <= 0 {
+		return nil
+	}
+
+	// 1. Inspect all active gsched GPU pods for rollout gates & cluster disruption budget.
+	var totalGPUPods int
+	var inFlightUnready int
+	usedGPUsByNode := make(map[string]int64)
+
+	for _, pod := range snap.Pods {
+		if isTerminalPod(pod) {
+			continue
+		}
+		gpus := api.RequestedGPUs(pod)
+		if pod.Spec.NodeName != "" && gpus > 0 {
+			usedGPUsByNode[pod.Spec.NodeName] += gpus
+		}
+
+		if pod.Spec.SchedulerName != cfg.SchedulerName || gpus == 0 {
+			continue
+		}
+
+		// Pause the entire cycle if any gsched GPU pod is Pending (active rollout / scale-up).
+		if pod.Spec.NodeName == "" || pod.Status.Phase == v1.PodPending {
+			return nil
+		}
+
+		totalGPUPods++
+		if pod.DeletionTimestamp != nil || !isPodReady(pod) {
+			inFlightUnready++
+		}
+	}
+
+	if totalGPUPods == 0 {
+		return nil
+	}
+
+	budget := (totalGPUPods * cfg.MaxEvictionsPercent) / 100
+	if budget < 1 {
+		budget = 1
+	}
+	remainingBudget := budget - inFlightUnready
+	if remainingBudget <= 0 {
+		return nil
+	}
+
+	// 2. Build schedulable GPU node map.
+	gpuNodes := make(map[string]*gpuNodeState)
+	for _, node := range snap.Nodes {
+		if !isNodeSchedulable(node) {
+			continue
+		}
+		totalGPUs := node.Status.Allocatable[api.ResourceNvidiaGPU]
+		if totalGPUs.Value() <= 0 {
+			continue
+		}
+		gpuInfo, err := api.ParseNodeGPUInfo(node)
+		if err != nil {
+			continue
+		}
+		gpuNodes[node.Name] = &gpuNodeState{
+			node:      node,
+			gpu:       gpuInfo,
+			totalGPUs: totalGPUs.Value(),
+			usedGPUs:  usedGPUsByNode[node.Name],
+		}
+	}
+
+	// 3. Index ReplicaSets for ownership & readiness checks.
+	rsMap := make(map[string]*appsv1.ReplicaSet, len(snap.ReplicaSets))
+	for _, rs := range snap.ReplicaSets {
+		rsMap[rs.Namespace+"/"+rs.Name] = rs
+	}
+
+	// 4. Evaluate each eligible Running gsched GPU pod.
+	var candidates []EvictionCandidate
+	for _, pod := range snap.Pods {
+		if isTerminalPod(pod) || pod.DeletionTimestamp != nil || pod.Status.Phase != v1.PodRunning || !isPodReady(pod) {
+			continue
+		}
+		if pod.Spec.SchedulerName != cfg.SchedulerName || pod.Spec.NodeName == "" {
+			continue
+		}
+		if !api.RebalanceAllowed(pod) {
+			continue
+		}
+
+		rsKey, ok := owningReplicaSetKey(pod)
+		if !ok {
+			continue
+		}
+		rs, ok := rsMap[rsKey]
+		if !ok || !isReplicaSetFullyReady(rs) {
+			continue
+		}
+
+		if cfg.Cooldown > 0 && lastEvicted != nil {
+			if prev, exists := lastEvicted[rsKey]; exists && now.Sub(prev) < cfg.Cooldown {
+				continue
+			}
+		}
+
+		if cfg.MinPodAge > 0 && now.Sub(podStartTime(pod)) < cfg.MinPodAge {
+			continue
+		}
+
+		req, err := api.ParsePodGPURequirements(pod)
+		if err != nil || req.RequestedGPUs == 0 {
+			continue
+		}
+
+		currentNode, ok := gpuNodes[pod.Spec.NodeName]
+		if !ok {
+			continue
+		}
+
+		cand, found := bestTargetForPod(pod, rsKey, req, currentNode, gpuNodes, cfg)
+		if found {
+			candidates = append(candidates, cand)
+		}
+	}
+
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	// 5. Sort deterministically: highest hourly dollar savings first, then defrag, then pod key.
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].HourlySavingsUSD != candidates[j].HourlySavingsUSD {
+			return candidates[i].HourlySavingsUSD > candidates[j].HourlySavingsUSD
+		}
+		if candidates[i].Reason != candidates[j].Reason {
+			return candidates[i].Reason == ReasonDefragmentation
+		}
+		return podKey(candidates[i].Pod) < podKey(candidates[j].Pod)
+	})
+
+	// 6. Greedily pick up to remainingBudget, at most 1 per ReplicaSet, with virtual GPU slot reservation.
+	reservedFreeGPUs := make(map[string]int64, len(gpuNodes))
+	for name, n := range gpuNodes {
+		reservedFreeGPUs[name] = n.freeGPUs()
+	}
+
+	evictedRS := make(map[string]bool)
+	var selected []EvictionCandidate
+	for _, cand := range candidates {
+		if len(selected) >= remainingBudget {
+			break
+		}
+		if evictedRS[cand.ReplicaSetKey] {
+			continue
+		}
+		if reservedFreeGPUs[cand.ToNode] < cand.RequestedGPUs {
+			continue
+		}
+		reservedFreeGPUs[cand.ToNode] -= cand.RequestedGPUs
+		evictedRS[cand.ReplicaSetKey] = true
+		selected = append(selected, cand)
+	}
+
+	return selected
+}
+
+func bestTargetForPod(
+	pod *v1.Pod,
+	rsKey string,
+	req *api.PodGPURequirements,
+	currentNode *gpuNodeState,
+	gpuNodes map[string]*gpuNodeState,
+	cfg Config,
+) (EvictionCandidate, bool) {
+	// Simulate GPUScheduler's exact scoring across currentNode (as if pod were rescheduled) + eligible target nodes.
+	currentUsedWithoutPod := currentNode.usedGPUs - req.RequestedGPUs
+	if currentUsedWithoutPod < 0 {
+		currentUsedWithoutPod = 0
+	}
+
+	scoreInputs := []plugin.NodeScoreInput{
+		{
+			Name:      currentNode.node.Name,
+			GPU:       currentNode.gpu,
+			TotalGPUs: currentNode.totalGPUs,
+			UsedGPUs:  currentUsedWithoutPod,
+		},
+	}
+
+	eligibleTargets := make([]*gpuNodeState, 0, len(gpuNodes))
+	for _, candidate := range gpuNodes {
+		if candidate.node.Name == currentNode.node.Name {
+			continue
+		}
+		if candidate.freeGPUs() < req.RequestedGPUs {
+			continue
+		}
+		if ok, _ := plugin.MatchNode(req, candidate.gpu); !ok {
+			continue
+		}
+		eligibleTargets = append(eligibleTargets, candidate)
+		scoreInputs = append(scoreInputs, plugin.NodeScoreInput{
+			Name:      candidate.node.Name,
+			GPU:       candidate.gpu,
+			TotalGPUs: candidate.totalGPUs,
+			UsedGPUs:  candidate.usedGPUs,
+		})
+	}
+
+	if len(eligibleTargets) == 0 {
+		return EvictionCandidate{}, false
+	}
+
+	scores := plugin.ScoreNodes(req, scoreInputs)
+	currentScore := scores[currentNode.node.Name]
+
+	// Find the highest-scoring eligible target (matching what gsched will pick after eviction).
+	sort.Slice(eligibleTargets, func(i, j int) bool {
+		si, sj := scores[eligibleTargets[i].node.Name], scores[eligibleTargets[j].node.Name]
+		if si != sj {
+			return si > sj
+		}
+		return eligibleTargets[i].node.Name < eligibleTargets[j].node.Name
+	})
+
+	winner := eligibleTargets[0]
+	if scores[winner.node.Name] <= currentScore {
+		// Prevent ping-pong: only evict if gsched strictly prefers the target node.
+		return EvictionCandidate{}, false
+	}
+
+	curCost := currentNode.gpu.CostPerGPUHour
+	winCost := winner.gpu.CostPerGPUHour
+	var savingsPct float64
+	if curCost > 0 && winCost < curCost {
+		savingsPct = (curCost - winCost) / curCost * 100.0
+	}
+	hourlySavings := (curCost - winCost) * float64(req.RequestedGPUs)
+	if hourlySavings < 0 {
+		hourlySavings = 0
+	}
+
+	if savingsPct >= cfg.MinSavingsPercent && hourlySavings > 0 {
+		return EvictionCandidate{
+			Pod:              pod,
+			ReplicaSetKey:    rsKey,
+			FromNode:         currentNode.node.Name,
+			ToNode:           winner.node.Name,
+			Reason:           ReasonCostSavings,
+			HourlySavingsUSD: hourlySavings,
+			SavingsPercent:   savingsPct,
+			RequestedGPUs:    req.RequestedGPUs,
+		}, true
+	}
+
+	isHighEndInterconnect := currentNode.gpu.Interconnect == api.TopologyNVLink || currentNode.gpu.Interconnect == api.TopologyNVSwitch
+	if cfg.DefragmentSingleGPU && req.RequestedGPUs == 1 && isHighEndInterconnect &&
+		winner.gpu.Interconnect == api.TopologyPCIe && winCost <= curCost {
+		return EvictionCandidate{
+			Pod:              pod,
+			ReplicaSetKey:    rsKey,
+			FromNode:         currentNode.node.Name,
+			ToNode:           winner.node.Name,
+			Reason:           ReasonDefragmentation,
+			HourlySavingsUSD: hourlySavings,
+			SavingsPercent:   savingsPct,
+			RequestedGPUs:    req.RequestedGPUs,
+		}, true
+	}
+
+	return EvictionCandidate{}, false
+}
+
+func isTerminalPod(pod *v1.Pod) bool {
+	return pod.Status.Phase == v1.PodSucceeded || pod.Status.Phase == v1.PodFailed
+}
+
+func isPodReady(pod *v1.Pod) bool {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == v1.PodReady && c.Status == v1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}
+
+func isNodeSchedulable(node *v1.Node) bool {
+	if node == nil || node.Spec.Unschedulable {
+		return false
+	}
+	for _, c := range node.Status.Conditions {
+		if c.Type == v1.NodeReady && c.Status == v1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}
+
+func owningReplicaSetKey(pod *v1.Pod) (string, bool) {
+	for _, ref := range pod.OwnerReferences {
+		if ref.Kind == "ReplicaSet" && ref.Name != "" {
+			return pod.Namespace + "/" + ref.Name, true
+		}
+	}
+	return "", false
+}
+
+func isReplicaSetFullyReady(rs *appsv1.ReplicaSet) bool {
+	desired := int32(1)
+	if rs.Spec.Replicas != nil {
+		desired = *rs.Spec.Replicas
+	}
+	return desired > 0 && rs.Status.ReadyReplicas >= desired
+}
+
+func podStartTime(pod *v1.Pod) time.Time {
+	if pod.Status.StartTime != nil {
+		return pod.Status.StartTime.Time
+	}
+	return pod.CreationTimestamp.Time
+}
+
+func podKey(pod *v1.Pod) string {
+	return fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
+}

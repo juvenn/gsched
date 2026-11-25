@@ -52,6 +52,10 @@ RUNTIME_CONFIG="${STATE_DIR}/${CLUSTER_NAME}-scheduler-config.yaml"
   echo "  kubeconfig: ${PWD}/${KUBECONFIG_PATH}"
 } > "${RUNTIME_CONFIG}"
 
+GSCHED_REBALANCE_ENABLED=true \
+GSCHED_REBALANCE_INTERVAL=2s \
+GSCHED_MIN_POD_AGE=0s \
+GSCHED_COOLDOWN=0s \
 ./bin/gsched \
   --config="${RUNTIME_CONFIG}" \
   --secure-port=0 \
@@ -180,6 +184,60 @@ wait_for_pod_scheduled "app=cpu-only-nginx" 1
 node_cpu=$(kubectl get pod cpu-only-nginx -o jsonpath='{.spec.nodeName}')
 echo "PASS Scenario 5 (non-GPU pod scheduled on ${node_cpu})"
 
+echo "==> Scenario 6: Live Cost Rebalancing (spillover pod moves when new Spot node joins)"
+# Delete Pending impossible-vram pod so the rebalancer's Pending-GPU-pod rollout gate clears.
+kubectl delete pod impossible-vram --wait=false >/dev/null 2>&1 || true
+kubectl wait --for=delete pod/impossible-vram --timeout=15s >/dev/null 2>&1 || true
+
+# Add a new cheap L4 Spot node ($0.28/GPU-hr); the 5th llama-8b-api replica on gpu-l4-od-1 ($0.70)
+# should be evicted by gsched's embedded rebalancer and rescheduled by gsched onto gpu-l4-spot-2.
+kubectl apply -f - <<'EOF'
+apiVersion: v1
+kind: Node
+metadata:
+  name: gpu-l4-spot-2
+  annotations:
+    kwok.x-k8s.io/node: fake
+    gsched.io/cost-per-gpu-hour: "0.28"
+  labels:
+    type: kwok
+    gsched.io/gpu-model: "L4"
+    gsched.io/gpu-vram-gb: "24"
+    gsched.io/interconnect: "pcie"
+    gsched.io/pricing-tier: "spot"
+status:
+  allocatable:
+    cpu: "32"
+    memory: 128Gi
+    pods: "110"
+    nvidia.com/gpu: "4"
+  capacity:
+    cpu: "32"
+    memory: 128Gi
+    pods: "110"
+    nvidia.com/gpu: "4"
+  phase: Running
+EOF
+kubectl wait --for=condition=Ready node/gpu-l4-spot-2 --timeout=30s
+
+rebalanced=0
+for _ in $(seq 1 20); do
+  od_count=$(kubectl get pods -l app=llama-8b-api -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | grep -c '^gpu-l4-od-1$' || true)
+  spot2_count=$(kubectl get pods -l app=llama-8b-api -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | grep -c '^gpu-l4-spot-2$' || true)
+  if [[ "${od_count}" -eq 0 && "${spot2_count}" -eq 1 ]]; then
+    rebalanced=1
+    break
+  fi
+  sleep 1
+done
+if [[ "${rebalanced}" -ne 1 ]]; then
+  echo "FAIL Scenario 6: expected spillover llama-8b-api pod to move from gpu-l4-od-1 to gpu-l4-spot-2"
+  kubectl get pods -l app=llama-8b-api -o wide
+  tail -n 40 "${SCHEDULER_LOG}"
+  exit 1
+fi
+echo "PASS Scenario 6 (spillover pod rebalanced: gpu-l4-od-1 -> gpu-l4-spot-2; all 5 replicas now on Spot!)"
+
 echo ""
-echo "All 5 KWOK functional scenarios PASSED!"
+echo "All 6 KWOK functional scenarios PASSED!"
 kubectl get pods -o wide

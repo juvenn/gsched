@@ -18,7 +18,8 @@ func newPluginWithRebalancer(ctx context.Context, obj k8sruntime.Object, handle 
 	if err != nil {
 		return nil, err
 	}
-	if err := rebalancer.StartFromEnv(ctx, handle.ClientSet(), handle.SharedInformerFactory(), handle.EventRecorder()); err != nil {
+
+	if err := rebalancer.StartFromEnv(ctx, handle.ClientSet(), handle.KubeConfig(), handle.SharedInformerFactory(), handle.EventRecorder()); err != nil {
 		return nil, err
 	}
 	return pl, nil

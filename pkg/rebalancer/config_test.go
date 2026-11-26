@@ -14,7 +14,9 @@ func TestConfigFromEnv(t *testing.T) {
 		if cfg.Enabled || cfg.SchedulerName != "gsched" || cfg.Interval != 10*time.Minute ||
 			cfg.MinSavingsPercent != 20 || cfg.MinPodAge != 5*time.Minute ||
 			cfg.MaxEvictionsPercent != 4 || cfg.Cooldown != 15*time.Minute ||
-			!cfg.DefragmentSingleGPU || cfg.DryRun {
+			!cfg.DefragmentSingleGPU || cfg.DryRun ||
+			!cfg.LeaderElect || cfg.LeaseNamespace != "kube-system" ||
+			cfg.LeaseName != "gsched-rebalancer" || cfg.LeaderIdentity != "" {
 			t.Fatalf("unexpected defaults: %+v", cfg)
 		}
 	})
@@ -30,6 +32,10 @@ func TestConfigFromEnv(t *testing.T) {
 			EnvCooldown:            "30s",
 			EnvDefragmentSingleGPU: "false",
 			EnvDryRun:              "true",
+			EnvLeaderElect:         "false",
+			EnvLeaseNamespace:      "gsched-system",
+			EnvLeaseName:           "custom-lease",
+			EnvPodName:             "gsched-replica-1",
 		}
 		cfg, err := ConfigFromEnv(func(k string) (string, bool) {
 			v, ok := env[k]
@@ -40,8 +46,19 @@ func TestConfigFromEnv(t *testing.T) {
 		}
 		if !cfg.Enabled || cfg.SchedulerName != "custom-gsched" || cfg.Interval != 3*time.Second ||
 			cfg.MinSavingsPercent != 15.5 || cfg.MinPodAge != 0 || cfg.MaxEvictionsPercent != 10 ||
-			cfg.Cooldown != 30*time.Second || cfg.DefragmentSingleGPU || !cfg.DryRun {
+			cfg.Cooldown != 30*time.Second || cfg.DefragmentSingleGPU || !cfg.DryRun ||
+			cfg.LeaderElect || cfg.LeaseNamespace != "gsched-system" ||
+			cfg.LeaseName != "custom-lease" || cfg.LeaderIdentity != "gsched-replica-1" {
 			t.Fatalf("unexpected overrides: %+v", cfg)
+		}
+	})
+
+	t.Run("Validate rejects invalid lease timings", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.LeaseDuration = 5 * time.Second
+		cfg.RenewDeadline = 10 * time.Second
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected error when LeaseDuration <= RenewDeadline")
 		}
 	})
 
@@ -60,6 +77,7 @@ func TestConfigFromEnv(t *testing.T) {
 		{EnvCooldown, "-10s"},
 		{EnvDefragmentSingleGPU, "nah"},
 		{EnvDryRun, "maybe"},
+		{EnvLeaderElect, "definitely"},
 	}
 
 	for _, tc := range invalidCases {

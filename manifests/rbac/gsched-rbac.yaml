@@ -1,0 +1,105 @@
+# RBAC for running gsched (GPUScheduler + embedded rebalancer) in HA mode.
+# Note: Kubernetes' built-in system:kube-scheduler ClusterRole only allows updating
+# the "kube-scheduler" Lease and does not grant pods/eviction. Bind gsched to
+# system:kube-scheduler PLUS the Role and ClusterRole below.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gsched
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: gsched-kube-scheduler
+subjects:
+  - kind: ServiceAccount
+    name: gsched
+    namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:kube-scheduler
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: gsched-volume-scheduler
+subjects:
+  - kind: ServiceAccount
+    name: gsched
+    namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:volume-scheduler
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gsched-auth-reader
+  namespace: kube-system
+subjects:
+  - kind: ServiceAccount
+    name: gsched
+    namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: extension-apiserver-authentication-reader
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gsched-leader-election
+  namespace: kube-system
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["gsched-scheduler", "gsched-rebalancer"]
+    verbs: ["get", "update", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gsched-leader-election
+  namespace: kube-system
+subjects:
+  - kind: ServiceAccount
+    name: gsched
+    namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: gsched-leader-election
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: gsched-rebalancer
+rules:
+  - apiGroups: [""]
+    resources: ["pods/eviction"]
+    verbs: ["create"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets", "deployments"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: gsched-rebalancer
+subjects:
+  - kind: ServiceAccount
+    name: gsched
+    namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: gsched-rebalancer

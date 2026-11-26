@@ -2,14 +2,20 @@ package rebalancer
 
 import (
 	"context"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	appslisters "k8s.io/client-go/listers/apps/v1"
 	corelisters "k8s.io/client-go/listers/core/v1"
@@ -150,4 +156,175 @@ func TestRunnerRunOnce(t *testing.T) {
 			t.Fatalf("expected no cooldown recorded on 429 PDB block")
 		}
 	})
+
+	t.Run("stops eviction loop immediately when context is canceled", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Enabled = true
+
+		client := fake.NewSimpleClientset()
+		runner, _ := newTestRunner(cfg, now, client, makeSnap())
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		if err := runner.RunOnce(ctx); err != nil {
+			t.Fatalf("RunOnce() error: %v", err)
+		}
+		if len(client.Actions()) != 0 {
+			t.Fatalf("expected 0 eviction calls on canceled context, got %d", len(client.Actions()))
+		}
+	})
+}
+
+func TestUniqueLeaderIdentity(t *testing.T) {
+	id1 := uniqueLeaderIdentity("same-host")
+	id2 := uniqueLeaderIdentity("same-host")
+	if !strings.HasPrefix(id1, "same-host_") || !strings.HasPrefix(id2, "same-host_") {
+		t.Fatalf("expected prefix same-host_, got %q and %q", id1, id2)
+	}
+	if id1 == id2 {
+		t.Fatalf("expected distinct per-process UUIDs for identical base, got %q", id1)
+	}
+}
+
+func TestStartFromEnvSingleton(t *testing.T) {
+	t.Setenv(EnvRebalanceEnabled, "true")
+
+	origStart := startRunnerFunc
+	startOnce = sync.Once{}
+	t.Cleanup(func() {
+		startRunnerFunc = origStart
+		startOnce = sync.Once{}
+	})
+
+	var calls atomic.Int32
+	startRunnerFunc = func(
+		_ context.Context,
+		_ Config,
+		_ kubernetes.Interface,
+		_ kubernetes.Interface,
+		_ informers.SharedInformerFactory,
+		_ events.EventRecorder,
+	) *Runner {
+		calls.Add(1)
+		return nil
+	}
+
+	client := fake.NewSimpleClientset()
+	factory := informers.NewSharedInformerFactory(client, 0)
+
+	for i := 0; i < 3; i++ {
+		if err := StartFromEnv(context.Background(), client, nil, factory, nil); err != nil {
+			t.Fatalf("StartFromEnv() call %d error: %v", i+1, err)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected StartFromEnv to spawn rebalancer once across multiple profile calls, got %d", got)
+	}
+}
+
+func TestRunnerLeaderElection(t *testing.T) {
+	now := time.Date(2026, 11, 25, 17, 0, 0, 0, time.UTC)
+	spotPrefs := map[string]string{
+		api.AnnotationMinVRAMGB:   "24",
+		api.AnnotationSpotPolicy:  "preferred",
+		api.AnnotationCostProfile: "cheapest",
+	}
+	snap := ClusterSnapshot{
+		Nodes: []*v1.Node{
+			testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4),
+			testNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.28", 4),
+		},
+		ReplicaSets: []*appsv1.ReplicaSet{testRS("llama-8b-rs", 1, 1)},
+		Pods: []*v1.Pod{
+			testPod("llama-8b-1", "gpu-l4-od-1", "llama-8b-rs", 1, 10*time.Minute, now, spotPrefs),
+		},
+	}
+
+	var evictionCount atomic.Int32
+	evictClient := fake.NewSimpleClientset()
+	evictClient.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() == "eviction" {
+			evictionCount.Add(1)
+			return true, nil, nil
+		}
+		return false, nil, nil
+	})
+	leaseClient := fake.NewSimpleClientset()
+
+	makeCfg := func(identity string) Config {
+		cfg := DefaultConfig()
+		cfg.Enabled = true
+		cfg.Interval = 50 * time.Millisecond
+		cfg.Cooldown = 10 * time.Minute
+		cfg.LeaderElect = true
+		cfg.LeaseNamespace = "kube-system"
+		cfg.LeaseName = "gsched-rebalancer-test"
+		cfg.LeaderIdentity = identity
+		cfg.LeaseDuration = 2 * time.Second
+		cfg.RenewDeadline = 1 * time.Second
+		cfg.RetryPeriod = 100 * time.Millisecond
+		return cfg
+	}
+
+	runnerA, _ := newTestRunner(makeCfg("gsched-a"), now, evictClient, snap)
+	runnerA.leaseClient = leaseClient
+	runnerB, _ := newTestRunner(makeCfg("gsched-b"), now, evictClient, snap)
+	runnerB.leaseClient = leaseClient
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	ctxB, cancelB := context.WithCancel(context.Background())
+	defer cancelA()
+	defer cancelB()
+
+	doneA := make(chan struct{})
+	doneB := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		runnerA.Run(ctxA)
+	}()
+
+	// Wait until runnerA acquires the Lease on leaseClient and performs exactly 1 eviction on evictClient.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		lease, err := leaseClient.CoordinationV1().Leases("kube-system").Get(context.Background(), "gsched-rebalancer-test", metav1.GetOptions{})
+		if err == nil && lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity == "gsched-a" && evictionCount.Load() >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if got := evictionCount.Load(); got != 1 {
+		t.Fatalf("expected leader gsched-a to perform exactly 1 eviction, got %d", got)
+	}
+
+	// Start standby runnerB and verify it does NOT evict while gsched-a holds the Lease.
+	go func() {
+		defer close(doneB)
+		runnerB.Run(ctxB)
+	}()
+	time.Sleep(350 * time.Millisecond)
+	if got := evictionCount.Load(); got != 1 {
+		t.Fatalf("expected standby gsched-b not to evict while gsched-a holds lease, got %d total evictions", got)
+	}
+
+	// Stop runnerA; verify runnerB takes over leadership on leaseClient.
+	cancelA()
+	<-doneA
+
+	failoverDeadline := time.Now().Add(4 * time.Second)
+	tookOver := false
+	for time.Now().Before(failoverDeadline) {
+		lease, err := leaseClient.CoordinationV1().Leases("kube-system").Get(context.Background(), "gsched-rebalancer-test", metav1.GetOptions{})
+		if err == nil && lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity == "gsched-b" {
+			tookOver = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	cancelB()
+	<-doneB
+
+	if !tookOver {
+		t.Fatalf("expected standby gsched-b to acquire lease after gsched-a stopped")
+	}
 }

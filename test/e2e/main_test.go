@@ -8,9 +8,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	v1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/e2e-framework/klient/decoder"
 	"sigs.k8s.io/e2e-framework/klient/k8s"
@@ -24,9 +26,12 @@ import (
 const clusterName = "gsched"
 
 var (
-	testenv      env.Environment
-	repoRoot     string
-	schedulerCmd *exec.Cmd
+	testenv        env.Environment
+	repoRoot       string
+	schedulerCmds  map[string]*exec.Cmd
+	replicaNames   = []string{"gsched-replica-1", "gsched-replica-2"}
+	gschedBinPath  string
+	runtimeCfgPath string
 )
 
 func TestMain(m *testing.M) {
@@ -120,11 +125,11 @@ func applySimulatedNodes() env.Func {
 
 func buildAndStartGSched() env.Func {
 	return func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
-		binPath := filepath.Join(repoRoot, "bin", "gsched")
-		if err := os.MkdirAll(filepath.Dir(binPath), 0o755); err != nil {
+		gschedBinPath = filepath.Join(repoRoot, "bin", "gsched")
+		if err := os.MkdirAll(filepath.Dir(gschedBinPath), 0o755); err != nil {
 			return ctx, err
 		}
-		build := exec.CommandContext(ctx, "go", "build", "-o", binPath, "./cmd/gsched")
+		build := exec.CommandContext(ctx, "go", "build", "-o", gschedBinPath, "./cmd/gsched")
 		build.Dir = repoRoot
 		if out, err := build.CombinedOutput(); err != nil {
 			return ctx, fmt.Errorf("go build gsched failed: %w\n%s", err, string(out))
@@ -136,46 +141,84 @@ func buildAndStartGSched() env.Func {
 		if err != nil {
 			return ctx, err
 		}
-		runtimeCfgPath := filepath.Join(localDir, clusterName+"-scheduler-config.yaml")
-		runtimeCfg := string(baseCfg) + fmt.Sprintf("\nclientConnection:\n  kubeconfig: %s\n", kubeconfigDst)
+		runtimeCfgPath = filepath.Join(localDir, clusterName+"-scheduler-config.yaml")
+		// Flip leaderElect to true while reusing resourceNamespace/resourceName from config/scheduler-config.yaml.
+		haCfg := strings.Replace(string(baseCfg), "leaderElect: false", "leaderElect: true", 1)
+		runtimeCfg := haCfg + fmt.Sprintf("\nclientConnection:\n  kubeconfig: %s\n", kubeconfigDst)
 		if err := os.WriteFile(runtimeCfgPath, []byte(runtimeCfg), 0o600); err != nil {
 			return ctx, err
 		}
 
-		logPath := filepath.Join(localDir, clusterName+"-scheduler.log")
-		logFile, err := os.Create(logPath)
+		schedulerCmds = make(map[string]*exec.Cmd, len(replicaNames))
+		for _, replica := range replicaNames {
+			if err := startGSchedReplica(replica); err != nil {
+				return ctx, err
+			}
+		}
+
+		// Wait until both kube-scheduler and rebalancer Leases are held instead of sleeping blindly.
+		r, err := cfg.NewClient()
 		if err != nil {
 			return ctx, err
 		}
-
-		cmd := exec.Command(binPath,
-			"--config="+runtimeCfgPath,
-			"--secure-port=0",
-			"--v=3",
-		)
-		cmd.Dir = repoRoot
-		cmd.Stdout = logFile
-		cmd.Stderr = logFile
-		cmd.Env = append(os.Environ(),
-			"GSCHED_REBALANCE_ENABLED=true",
-			"GSCHED_REBALANCE_INTERVAL=2s",
-			"GSCHED_MIN_POD_AGE=0s",
-			"GSCHED_COOLDOWN=0s",
-		)
-		if err := cmd.Start(); err != nil {
-			return ctx, fmt.Errorf("starting gsched: %w", err)
+		err = wait.For(func(ctx context.Context) (bool, error) {
+			for _, leaseName := range []string{"gsched-scheduler", "gsched-rebalancer"} {
+				var lease coordinationv1.Lease
+				if err := r.Resources().Get(ctx, leaseName, "kube-system", &lease); err != nil {
+					return false, nil
+				}
+				if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity == "" {
+					return false, nil
+				}
+			}
+			return true, nil
+		}, wait.WithTimeout(20*time.Second), wait.WithInterval(300*time.Millisecond))
+		if err != nil {
+			return ctx, fmt.Errorf("waiting for gsched HA leases to be acquired: %w", err)
 		}
-		schedulerCmd = cmd
-		time.Sleep(2 * time.Second)
 		return ctx, nil
 	}
 }
 
+func startGSchedReplica(replica string) error {
+	localDir := filepath.Join(repoRoot, ".local")
+	logPath := filepath.Join(localDir, replica+".log")
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+
+	cmd := exec.Command(gschedBinPath,
+		"--config="+runtimeCfgPath,
+		"--secure-port=0",
+		"--v=3",
+	)
+	cmd.Dir = repoRoot
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	cmd.Env = append(os.Environ(),
+		"POD_NAME="+replica,
+		"GSCHED_LEASE_NAMESPACE=kube-system",
+		"GSCHED_LEASE_NAME=gsched-rebalancer",
+		"GSCHED_REBALANCE_ENABLED=true",
+		"GSCHED_REBALANCE_INTERVAL=2s",
+		"GSCHED_MIN_POD_AGE=0s",
+		"GSCHED_COOLDOWN=0s",
+	)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("starting %s: %w", replica, err)
+	}
+	schedulerCmds[replica] = cmd
+	return nil
+}
+
 func stopGSched() env.Func {
 	return func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
-		if schedulerCmd != nil && schedulerCmd.Process != nil {
-			_ = schedulerCmd.Process.Kill()
-			_, _ = schedulerCmd.Process.Wait()
+		for _, cmd := range schedulerCmds {
+			if cmd != nil && cmd.Process != nil {
+				_ = cmd.Process.Kill()
+				_, _ = cmd.Process.Wait()
+			}
 		}
 		return ctx, nil
 	}
@@ -183,15 +226,17 @@ func stopGSched() env.Func {
 
 func printKeepClusterHint() env.Func {
 	return func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
-		pid := 0
-		if schedulerCmd != nil && schedulerCmd.Process != nil {
-			pid = schedulerCmd.Process.Pid
+		var pids []string
+		for _, name := range replicaNames {
+			if cmd := schedulerCmds[name]; cmd != nil && cmd.Process != nil {
+				pids = append(pids, fmt.Sprintf("%d", cmd.Process.Pid))
+			}
 		}
 		kubeconfigDst := filepath.Join(repoRoot, ".local", clusterName+".kubeconfig")
-		fmt.Printf("\n==> KEEP_CLUSTER=1 set; leaving KWOK cluster %q and gsched (PID %d) running.\n", clusterName, pid)
+		fmt.Printf("\n==> KEEP_CLUSTER=1 set; leaving KWOK cluster %q and gsched replicas (PIDs %s) running.\n", clusterName, strings.Join(pids, ", "))
 		fmt.Printf("    Play with:  export KUBECONFIG=%s\n", kubeconfigDst)
 		fmt.Printf("                kubectl get pods -o wide\n")
-		fmt.Printf("    Teardown:   kill %d && kwokctl delete cluster --name %s\n\n", pid, clusterName)
+		fmt.Printf("    Teardown:   kill %s && kwokctl delete cluster --name %s\n\n", strings.Join(pids, " "), clusterName)
 		return ctx, nil
 	}
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -12,26 +14,38 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	appslisters "k8s.io/client-go/listers/apps/v1"
 	corelisters "k8s.io/client-go/listers/core/v1"
+	restclient "k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/tools/leaderelection"
+	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/klog/v2"
+)
+
+// startOnce guards against spawning duplicate rebalancer goroutines in a single process
+// when kube-scheduler instantiates GPUScheduler across multiple scheduling profiles.
+var (
+	startOnce       sync.Once
+	startRunnerFunc = startRunner
 )
 
 // Runner executes periodic GPU rebalancing cycles using shared client-go Informer caches
 // and the policy/v1 Eviction API.
 type Runner struct {
-	cfg        Config
-	client     kubernetes.Interface
-	podLister  corelisters.PodLister
-	nodeLister corelisters.NodeLister
-	rsLister   appslisters.ReplicaSetLister
-	recorder   events.EventRecorder
-	synced     []cache.InformerSynced
-	now        func() time.Time
+	cfg         Config
+	client      kubernetes.Interface
+	leaseClient kubernetes.Interface
+	podLister   corelisters.PodLister
+	nodeLister  corelisters.NodeLister
+	rsLister    appslisters.ReplicaSetLister
+	recorder    events.EventRecorder
+	synced      []cache.InformerSynced
+	now         func() time.Time
 
 	mu          sync.Mutex
 	lastEvicted map[string]time.Time
@@ -39,9 +53,12 @@ type Runner struct {
 
 // StartFromEnv loads GSCHED_* configuration and, if enabled, starts the background rebalancer
 // sharing kube-scheduler's InformerFactory, ClientSet, and EventRecorder.
+// When leader election is enabled and kubeConfig is non-nil, a dedicated low-QPS client with a
+// bounded request timeout is created lazily once to isolate Lease renewals from scheduler traffic.
 func StartFromEnv(
 	ctx context.Context,
 	client kubernetes.Interface,
+	kubeConfig *restclient.Config,
 	informerFactory informers.SharedInformerFactory,
 	recorder events.EventRecorder,
 ) error {
@@ -57,18 +74,59 @@ func StartFromEnv(
 		return fmt.Errorf("rebalancer requires non-nil client and informerFactory")
 	}
 
+	var startErr error
+	started := false
+	startOnce.Do(func() {
+		started = true
+		leaseClient := client
+		if cfg.LeaderElect && kubeConfig != nil {
+			lcCfg := restclient.AddUserAgent(restclient.CopyConfig(kubeConfig), "gsched-rebalancer-leader-election")
+			lcCfg.QPS = 5
+			lcCfg.Burst = 10
+			lcCfg.Timeout = cfg.RenewDeadline / 2
+			dedicated, err := kubernetes.NewForConfig(lcCfg)
+			if err != nil {
+				startErr = fmt.Errorf("creating rebalancer leader-election client: %w", err)
+				return
+			}
+			leaseClient = dedicated
+		}
+		startRunnerFunc(ctx, cfg, client, leaseClient, informerFactory, recorder)
+	})
+	if startErr != nil {
+		return startErr
+	}
+	if !started {
+		klog.V(2).InfoS("Embedded GPU rebalancer already started in this process; skipping duplicate initialization")
+	}
+	return nil
+}
+
+func startRunner(
+	ctx context.Context,
+	cfg Config,
+	client kubernetes.Interface,
+	leaseClient kubernetes.Interface,
+	informerFactory informers.SharedInformerFactory,
+	recorder events.EventRecorder,
+) *Runner {
 	// Register informers before kube-scheduler starts the shared factory.
 	podInformer := informerFactory.Core().V1().Pods()
 	nodeInformer := informerFactory.Core().V1().Nodes()
 	rsInformer := informerFactory.Apps().V1().ReplicaSets()
 
+	if cfg.LeaderElect {
+		cfg.LeaderIdentity = uniqueLeaderIdentity(cfg.LeaderIdentity)
+	}
+
 	runner := &Runner{
-		cfg:        cfg,
-		client:     client,
-		podLister:  podInformer.Lister(),
-		nodeLister: nodeInformer.Lister(),
-		rsLister:   rsInformer.Lister(),
-		recorder:   recorder,
+		cfg:         cfg,
+		client:      client,
+		leaseClient: leaseClient,
+		podLister:   podInformer.Lister(),
+		nodeLister:  nodeInformer.Lister(),
+		rsLister:    rsInformer.Lister(),
+		recorder:    recorder,
 		synced: []cache.InformerSynced{
 			podInformer.Informer().HasSynced,
 			nodeInformer.Informer().HasSynced,
@@ -86,13 +144,32 @@ func StartFromEnv(
 		"cooldown", cfg.Cooldown,
 		"defragmentSingleGPU", cfg.DefragmentSingleGPU,
 		"dryRun", cfg.DryRun,
+		"leaderElect", cfg.LeaderElect,
+		"leaseNamespace", cfg.LeaseNamespace,
+		"leaseName", cfg.LeaseName,
+		"identity", cfg.LeaderIdentity,
 	)
 
 	go runner.Run(ctx)
-	return nil
+	return runner
+}
+
+// uniqueLeaderIdentity builds a per-process unique Lease holder identity (<base>_<uuid>)
+// so two processes sharing a hostname (e.g. hostNetwork: true) or env never collide on leadership.
+func uniqueLeaderIdentity(base string) string {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		if host, err := os.Hostname(); err == nil && strings.TrimSpace(host) != "" {
+			base = strings.TrimSpace(host)
+		} else {
+			base = "gsched-rebalancer"
+		}
+	}
+	return fmt.Sprintf("%s_%s", base, uuid.NewUUID())
 }
 
 // Run blocks until ctx is canceled, executing RunOnce on a jittered periodic interval.
+// When LeaderElect is enabled, only the holder of the coordination.k8s.io/v1 Lease runs the loop.
 func (r *Runner) Run(ctx context.Context) {
 	if len(r.synced) > 0 {
 		if !cache.WaitForCacheSync(ctx.Done(), r.synced...) {
@@ -101,6 +178,100 @@ func (r *Runner) Run(ctx context.Context) {
 		}
 	}
 
+	if r.cfg.LeaderElect {
+		r.runWithLeaderElection(ctx)
+		return
+	}
+
+	r.runLoop(ctx)
+}
+
+func (r *Runner) runWithLeaderElection(ctx context.Context) {
+	identity := r.cfg.LeaderIdentity
+	if identity == "" {
+		identity = uniqueLeaderIdentity("")
+	}
+	leaseDuration := r.cfg.LeaseDuration
+	if leaseDuration <= 0 {
+		leaseDuration = 15 * time.Second
+	}
+	renewDeadline := r.cfg.RenewDeadline
+	if renewDeadline <= 0 {
+		renewDeadline = 10 * time.Second
+	}
+	retryPeriod := r.cfg.RetryPeriod
+	if retryPeriod <= 0 {
+		retryPeriod = 2 * time.Second
+	}
+
+	leaseClient := r.leaseClient
+	if leaseClient == nil {
+		leaseClient = r.client
+	}
+
+	lock := &resourcelock.LeaseLock{
+		LeaseMeta: metav1.ObjectMeta{
+			Name:      r.cfg.LeaseName,
+			Namespace: r.cfg.LeaseNamespace,
+		},
+		Client: leaseClient.CoordinationV1(),
+		LockConfig: resourcelock.ResourceLockConfig{
+			Identity: identity,
+		},
+	}
+
+	for ctx.Err() == nil {
+		elector, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
+			Lock:            lock,
+			ReleaseOnCancel: true,
+			LeaseDuration:   leaseDuration,
+			RenewDeadline:   renewDeadline,
+			RetryPeriod:     retryPeriod,
+			Name:            r.cfg.LeaseName,
+			Callbacks: leaderelection.LeaderCallbacks{
+				OnStartedLeading: func(leaderCtx context.Context) {
+					klog.InfoS("Acquired GPU rebalancer leader lease",
+						"identity", identity,
+						"lease", r.cfg.LeaseNamespace+"/"+r.cfg.LeaseName,
+					)
+					r.runLoop(leaderCtx)
+				},
+				OnStoppedLeading: func() {
+					if ctx.Err() != nil {
+						klog.InfoS("Stopped GPU rebalancer leader loop on context cancellation",
+							"identity", identity,
+							"lease", r.cfg.LeaseNamespace+"/"+r.cfg.LeaseName,
+						)
+						return
+					}
+					klog.InfoS("Lost GPU rebalancer leader lease",
+						"identity", identity,
+						"lease", r.cfg.LeaseNamespace+"/"+r.cfg.LeaseName,
+					)
+				},
+				OnNewLeader: func(current string) {
+					if current == identity {
+						return
+					}
+					klog.InfoS("GPU rebalancer observing leader",
+						"identity", identity,
+						"leader", current,
+						"lease", r.cfg.LeaseNamespace+"/"+r.cfg.LeaseName,
+					)
+				},
+			},
+		})
+		if err != nil {
+			klog.ErrorS(err, "Failed to initialize GPU rebalancer leader elector")
+			return
+		}
+
+		// Blocks until leadership is lost or ctx is canceled; if ctx is still active, rejoin as standby.
+		elector.Run(ctx)
+	}
+}
+
+func (r *Runner) runLoop(ctx context.Context) {
 	for {
 		delay := jitteredInterval(r.cfg.Interval)
 		timer := time.NewTimer(delay)
@@ -145,6 +316,11 @@ func (r *Runner) RunOnce(ctx context.Context) error {
 	}
 
 	for _, cand := range plan {
+		if err := ctx.Err(); err != nil {
+			klog.InfoS("Stopping GPU rebalance eviction loop due to context cancellation", "reason", err)
+			return nil
+		}
+
 		msg := fmt.Sprintf("rebalancing pod %s/%s from %s to %s (%s, est. saves $%.2f/hr)",
 			cand.Pod.Namespace, cand.Pod.Name, cand.FromNode, cand.ToNode, cand.Reason, cand.HourlySavingsUSD)
 

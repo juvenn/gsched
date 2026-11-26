@@ -18,6 +18,10 @@ const (
 	EnvCooldown            = "GSCHED_COOLDOWN"
 	EnvDefragmentSingleGPU = "GSCHED_DEFRAGMENT_SINGLE_GPU"
 	EnvDryRun              = "GSCHED_DRY_RUN"
+	EnvLeaderElect         = "GSCHED_LEADER_ELECT"
+	EnvLeaseNamespace      = "GSCHED_LEASE_NAMESPACE"
+	EnvLeaseName           = "GSCHED_LEASE_NAME"
+	EnvPodName             = "POD_NAME"
 )
 
 // Config holds the runtime parameters for the embedded GPU rebalancer.
@@ -31,6 +35,14 @@ type Config struct {
 	Cooldown            time.Duration
 	DefragmentSingleGPU bool
 	DryRun              bool
+
+	LeaderElect    bool
+	LeaseNamespace string
+	LeaseName      string
+	LeaderIdentity string
+	LeaseDuration  time.Duration
+	RenewDeadline  time.Duration
+	RetryPeriod    time.Duration
 }
 
 // DefaultConfig returns safe production defaults tuned to avoid thundering-herd disruption.
@@ -45,6 +57,13 @@ func DefaultConfig() Config {
 		Cooldown:            15 * time.Minute,
 		DefragmentSingleGPU: true,
 		DryRun:              false,
+
+		LeaderElect:    true,
+		LeaseNamespace: "kube-system",
+		LeaseName:      "gsched-rebalancer",
+		LeaseDuration:  15 * time.Second,
+		RenewDeadline:  10 * time.Second,
+		RetryPeriod:    2 * time.Second,
 	}
 }
 
@@ -125,5 +144,46 @@ func ConfigFromEnv(lookup func(string) (string, bool)) (Config, error) {
 		cfg.DryRun = b
 	}
 
+	if v, ok := lookup(EnvLeaderElect); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return cfg, fmt.Errorf("invalid %s=%q: %w", EnvLeaderElect, v, err)
+		}
+		cfg.LeaderElect = b
+	}
+
+	if v, ok := lookup(EnvLeaseNamespace); ok && strings.TrimSpace(v) != "" {
+		cfg.LeaseNamespace = strings.TrimSpace(v)
+	}
+
+	if v, ok := lookup(EnvLeaseName); ok && strings.TrimSpace(v) != "" {
+		cfg.LeaseName = strings.TrimSpace(v)
+	}
+
+	if v, ok := lookup(EnvPodName); ok && strings.TrimSpace(v) != "" {
+		cfg.LeaderIdentity = strings.TrimSpace(v)
+	}
+
+	if err := cfg.Validate(); err != nil {
+		return cfg, err
+	}
+
 	return cfg, nil
+}
+
+// Validate checks cross-field invariants (such as Lease leader election timings).
+func (c Config) Validate() error {
+	if c.LeaderElect {
+		if strings.TrimSpace(c.LeaseNamespace) == "" {
+			return fmt.Errorf("leaseNamespace must be non-empty when leader election is enabled")
+		}
+		if strings.TrimSpace(c.LeaseName) == "" {
+			return fmt.Errorf("leaseName must be non-empty when leader election is enabled")
+		}
+		if c.RetryPeriod <= 0 || c.RenewDeadline <= c.RetryPeriod || c.LeaseDuration <= c.RenewDeadline {
+			return fmt.Errorf("invalid lease timings: require LeaseDuration (%s) > RenewDeadline (%s) > RetryPeriod (%s) > 0",
+				c.LeaseDuration, c.RenewDeadline, c.RetryPeriod)
+		}
+	}
+	return nil
 }

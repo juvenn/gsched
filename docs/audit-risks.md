@@ -89,7 +89,7 @@ This document tracks the top risks identified during the code & E2E audit of Pha
 
 ## Additional E2E Hygiene Backlog
 
-- [ ] **Independent E2E scenarios:** Avoid cross-scenario state coupling (Scenario 6 currently depends on Scenario 1 & 4).
+- [x] **Independent E2E scenarios:** Split monolithic `test/e2e/gsched_test.go` into independent functional suites (`scheduling_test.go`, `rebalancing_test.go`, `ha_test.go`) with per-feature `Teardown` cleanup.
 - [ ] **Live PDB E2E test:** Verify a `PodDisruptionBudget` (`minAvailable: 100%`) actually blocks eviction with `429` against KWOK's apiserver.
 - [ ] **Stronger Scenario 5 assertion:** Taint GPU nodes in a dedicated test or assert non-GPU placement behavior explicitly.
 - [ ] **Startup RBAC / Lease acquisition warning:** Log a clear warning (or `SelfSubjectAccessReview` check) if a replica cannot acquire/observe the `gsched-rebalancer` Lease due to missing RBAC.

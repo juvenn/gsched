@@ -1,0 +1,128 @@
+//go:build e2e
+
+package e2e
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
+	"sigs.k8s.io/e2e-framework/klient/wait"
+	"sigs.k8s.io/e2e-framework/pkg/envconf"
+	"sigs.k8s.io/e2e-framework/pkg/features"
+
+	"gsched/pkg/api"
+)
+
+func TestRebalancing(t *testing.T) {
+	spotPrefs := map[string]string{
+		api.AnnotationMinVRAMGB:   "24",
+		api.AnnotationSpotPolicy:  "preferred",
+		api.AnnotationCostProfile: "cheapest",
+	}
+
+	costRebalanceAndSingleReplicaGuard := features.New("Live Cost Rebalancing & Single-Replica Protection").
+		Setup(func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
+			r := cfg.Client().Resources()
+
+			// 1. Deploy 5-replica multi-replica workload: 4 pack onto gpu-l4-spot-1, 1 spills to gpu-l4-od-1.
+			multiDep := makeGPUDeployment("rebal-multi", 5, 1, spotPrefs)
+			if err := r.Create(ctx, multiDep); err != nil {
+				t.Fatalf("creating rebal-multi deployment: %v", err)
+			}
+			multiPods, err := waitForScheduledPods(ctx, r, "app=rebal-multi", 5)
+			if err != nil {
+				t.Fatalf("waiting for rebal-multi pods: %v", err)
+			}
+			counts := make(map[string]int)
+			for _, p := range multiPods {
+				counts[p.Spec.NodeName]++
+			}
+			if counts["gpu-l4-spot-1"] != 4 || counts["gpu-l4-od-1"] != 1 {
+				t.Fatalf("expected rebal-multi initial placement 4 on gpu-l4-spot-1 and 1 on gpu-l4-od-1, got %v", counts)
+			}
+
+			// 2. Deploy 1-replica workload: spills onto gpu-l4-od-1 and must NOT be evicted.
+			soloDep := makeGPUDeployment("solo-spillover", 1, 1, spotPrefs)
+			if err := r.Create(ctx, soloDep); err != nil {
+				t.Fatalf("creating solo-spillover deployment: %v", err)
+			}
+			soloPods, err := waitForScheduledPods(ctx, r, "app=solo-spillover", 1)
+			if err != nil {
+				t.Fatalf("waiting for solo-spillover pod: %v", err)
+			}
+			if soloPods[0].Spec.NodeName != "gpu-l4-od-1" {
+				t.Fatalf("expected solo-spillover to spill onto gpu-l4-od-1, got %s", soloPods[0].Spec.NodeName)
+			}
+
+			// 3. Add a new cheap L4 Spot node ($0.28/GPU-hr).
+			spotNode := makeKWOKGPUNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.28", 4)
+			if err := r.Create(ctx, spotNode); err != nil {
+				t.Fatalf("creating gpu-l4-spot-2: %v", err)
+			}
+			return ctx
+		}).
+		Assess("rebalances multi-replica spillover to gpu-l4-spot-2 with 1 eviction event and preserves single-replica service", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
+			r := cfg.Client().Resources()
+			err := wait.For(func(ctx context.Context) (bool, error) {
+				var list v1.PodList
+				if err := r.List(ctx, &list, resources.WithLabelSelector("app=rebal-multi")); err != nil {
+					return false, err
+				}
+				counts := make(map[string]int)
+				for _, p := range list.Items {
+					if p.DeletionTimestamp == nil && p.Spec.NodeName != "" {
+						counts[p.Spec.NodeName]++
+					}
+				}
+				return counts["gpu-l4-od-1"] == 0 && counts["gpu-l4-spot-1"] == 4 && counts["gpu-l4-spot-2"] == 1, nil
+			}, wait.WithTimeout(30*time.Second), wait.WithInterval(300*time.Millisecond))
+			if err != nil {
+				t.Fatalf("expected rebal-multi spillover pod to move from gpu-l4-od-1 to gpu-l4-spot-2: %v", err)
+			}
+
+			// Verify exactly 1 RebalanceEvicted Event was emitted across both HA replicas.
+			var events v1.EventList
+			if err := r.List(ctx, &events, resources.WithFieldSelector("reason=RebalanceEvicted")); err != nil {
+				t.Fatalf("listing RebalanceEvicted events: %v", err)
+			}
+			if len(events.Items) != 1 {
+				t.Fatalf("expected exactly 1 RebalanceEvicted event across 2 replicas, got %d", len(events.Items))
+			}
+
+			// Verify single-replica solo-spillover was NOT evicted and remains on gpu-l4-od-1.
+			var soloList v1.PodList
+			if err := r.List(ctx, &soloList, resources.WithLabelSelector("app=solo-spillover")); err != nil {
+				t.Fatalf("listing solo-spillover pods: %v", err)
+			}
+			if len(soloList.Items) != 1 || soloList.Items[0].Spec.NodeName != "gpu-l4-od-1" {
+				t.Fatalf("expected single-replica solo-spillover to remain on gpu-l4-od-1, got %+v", soloList.Items)
+			}
+			return ctx
+		}).
+		Teardown(func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
+			r := cfg.Client().Resources()
+			for _, name := range []string{"rebal-multi", "solo-spillover"} {
+				if err := deleteIfExists(ctx, r, &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}}); err != nil {
+					t.Fatalf("deleting %s: %v", name, err)
+				}
+			}
+			if err := waitForNoPods(ctx, r, "app=rebal-multi"); err != nil {
+				t.Fatalf("waiting for rebal-multi cleanup: %v", err)
+			}
+			if err := waitForNoPods(ctx, r, "app=solo-spillover"); err != nil {
+				t.Fatalf("waiting for solo-spillover cleanup: %v", err)
+			}
+			if err := deleteIfExists(ctx, r, &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-l4-spot-2"}}); err != nil {
+				t.Fatalf("deleting gpu-l4-spot-2: %v", err)
+			}
+			return ctx
+		}).
+		Feature()
+
+	testenv.Test(t, costRebalanceAndSingleReplicaGuard)
+}

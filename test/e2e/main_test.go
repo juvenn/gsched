@@ -142,9 +142,7 @@ func buildAndStartGSched() env.Func {
 			return ctx, err
 		}
 		runtimeCfgPath = filepath.Join(localDir, clusterName+"-scheduler-config.yaml")
-		// Flip leaderElect to true while reusing resourceNamespace/resourceName from config/scheduler-config.yaml.
-		haCfg := strings.Replace(string(baseCfg), "leaderElect: false", "leaderElect: true", 1)
-		runtimeCfg := haCfg + fmt.Sprintf("\nclientConnection:\n  kubeconfig: %s\n", kubeconfigDst)
+		runtimeCfg := string(baseCfg) + fmt.Sprintf("\nclientConnection:\n  kubeconfig: %s\n", kubeconfigDst)
 		if err := os.WriteFile(runtimeCfgPath, []byte(runtimeCfg), 0o600); err != nil {
 			return ctx, err
 		}

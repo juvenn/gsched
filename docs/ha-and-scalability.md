@@ -48,7 +48,7 @@ Both components in `gsched` make cluster-wide placement decisions against an in-
 - **Replicas:** `2` (minimum for HA) or `3` (recommended for zero-downtime maintenance).
 - **Spread:** `podAntiAffinity` across control-plane nodes / availability zones.
 - **Disruption Protection:** `PodDisruptionBudget` with `minAvailable: 1`.
-- **Leader Election:** Set `leaderElection.leaderElect: true` in [config/scheduler-config.yaml](../config/scheduler-config.yaml) (which already pins `resourceNamespace: kube-system` and `resourceName: gsched-scheduler` so it never collides with the default `kube-scheduler` Lease). Rebalancer leader election (`GSCHED_LEADER_ELECT`) is **enabled by default**; inject `POD_NAME` via the Downward API (set `GSCHED_LEADER_ELECT=false` only for single-process local dev).
+- **Leader Election:** Enabled by default for both components — [config/scheduler-config.yaml](../config/scheduler-config.yaml) enables `leaderElect: true` pinned to `kube-system/gsched-scheduler`, and `GSCHED_LEADER_ELECT` defaults to `true` (`kube-system/gsched-rebalancer`). Inject `POD_NAME` via the Downward API (set `GSCHED_LEADER_ELECT=false` only for single-process local dev).
 - **RBAC:** Apply [manifests/rbac/gsched-rbac.yaml](../manifests/rbac/gsched-rbac.yaml) and run the Deployment with `serviceAccountName: gsched`.
 - **Safe Rollout of Rebalancer:** Start with `GSCHED_DRY_RUN=true` in new clusters to observe planned evictions via Kubernetes Events (`RebalanceDryRun`) before enabling live evictions.
 

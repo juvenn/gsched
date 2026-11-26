@@ -102,7 +102,7 @@ func TestPlan(t *testing.T) {
 				testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4),
 				testNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.28", 4),
 			},
-			ReplicaSets: []*appsv1.ReplicaSet{testRS("llama-8b-rs", 1, 1)},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("llama-8b-rs", 2, 2)},
 			Pods: []*v1.Pod{
 				testPod("llama-8b-1", "gpu-l4-od-1", "llama-8b-rs", 1, 10*time.Minute, now, spotPrefs),
 			},
@@ -117,13 +117,29 @@ func TestPlan(t *testing.T) {
 		}
 	})
 
+	t.Run("skips single-replica ReplicaSet to prevent full-service downtime", func(t *testing.T) {
+		snap := ClusterSnapshot{
+			Nodes: []*v1.Node{
+				testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4),
+				testNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.28", 4),
+			},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("solo-rs", 1, 1)},
+			Pods: []*v1.Pod{
+				testPod("solo-1", "gpu-l4-od-1", "solo-rs", 1, 10*time.Minute, now, spotPrefs),
+			},
+		}
+		if plan := Plan(now, baseCfg, snap, nil); len(plan) != 0 {
+			t.Fatalf("expected 0 evictions for single-replica ReplicaSet, got %+v", plan)
+		}
+	})
+
 	t.Run("below min savings threshold does not evict", func(t *testing.T) {
 		snap := ClusterSnapshot{
 			Nodes: []*v1.Node{
 				testNode("gpu-l4-a", "L4", 24, "pcie", "on-demand", "0.70", 4),
 				testNode("gpu-l4-b", "L4", 24, "pcie", "on-demand", "0.63", 4), // 10% cheaper < 20%
 			},
-			ReplicaSets: []*appsv1.ReplicaSet{testRS("rs-1", 1, 1)},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("rs-1", 2, 2)},
 			Pods: []*v1.Pod{
 				testPod("p1", "gpu-l4-a", "rs-1", 1, 10*time.Minute, now, spotPrefs),
 			},
@@ -143,7 +159,7 @@ func TestPlan(t *testing.T) {
 				testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4),
 				testNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.28", 4),
 			},
-			ReplicaSets: []*appsv1.ReplicaSet{testRS("rs-1", 1, 1), testRS("rs-2", 1, 0)},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("rs-1", 2, 2), testRS("rs-2", 2, 1)},
 			Pods: []*v1.Pod{
 				testPod("p1", "gpu-l4-od-1", "rs-1", 1, 10*time.Minute, now, spotPrefs),
 				pendingPod,
@@ -181,9 +197,9 @@ func TestPlan(t *testing.T) {
 				testNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.28", 8),
 			},
 			ReplicaSets: []*appsv1.ReplicaSet{
-				testRS("rs-young", 1, 1),
-				testRS("rs-optout", 1, 1),
-				testRS("rs-cool", 1, 1),
+				testRS("rs-young", 2, 2),
+				testRS("rs-optout", 2, 2),
+				testRS("rs-cool", 2, 2),
 			},
 			Pods: []*v1.Pod{
 				testPod("standalone", "gpu-l4-od-1", "", 1, 10*time.Minute, now, spotPrefs),
@@ -212,7 +228,7 @@ func TestPlan(t *testing.T) {
 				testNode("gpu-h100-od-1", "H100", 80, "nvswitch", "on-demand", "0.70", 8),
 				testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4),
 			},
-			ReplicaSets: []*appsv1.ReplicaSet{testRS("rs-small", 1, 1)},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("rs-small", 2, 2)},
 			Pods: []*v1.Pod{
 				testPod("small-1gpu", "gpu-h100-od-1", "rs-small", 1, 10*time.Minute, now, odPrefs),
 			},

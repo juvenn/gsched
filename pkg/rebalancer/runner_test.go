@@ -67,7 +67,7 @@ func TestRunnerRunOnce(t *testing.T) {
 				testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4),
 				testNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.28", 4),
 			},
-			ReplicaSets: []*appsv1.ReplicaSet{testRS("llama-8b-rs", 1, 1)},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("llama-8b-rs", 2, 2)},
 			Pods: []*v1.Pod{
 				testPod("llama-8b-1", "gpu-l4-od-1", "llama-8b-rs", 1, 10*time.Minute, now, spotPrefs),
 			},
@@ -235,7 +235,7 @@ func TestRunnerLeaderElection(t *testing.T) {
 			testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4),
 			testNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.28", 4),
 		},
-		ReplicaSets: []*appsv1.ReplicaSet{testRS("llama-8b-rs", 1, 1)},
+		ReplicaSets: []*appsv1.ReplicaSet{testRS("llama-8b-rs", 2, 2)},
 		Pods: []*v1.Pod{
 			testPod("llama-8b-1", "gpu-l4-od-1", "llama-8b-rs", 1, 10*time.Minute, now, spotPrefs),
 		},

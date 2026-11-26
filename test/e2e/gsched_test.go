@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -232,6 +233,49 @@ func TestGSchedEndToEnd(t *testing.T) {
 				t.Fatalf("deleting impossible-vram: %v", err)
 			}
 
+			// Deploy a 1-replica spillover service onto gpu-l4-od-1 before adding gpu-l4-spot-2
+			// to verify single-replica services are NOT evicted by the rebalancer.
+			one := int32(1)
+			q := resource.MustParse("1")
+			soloDep := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: "solo-spillover", Namespace: "default"},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: &one,
+					Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "solo-spillover"}},
+					Template: v1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{
+							Labels: map[string]string{"app": "solo-spillover"},
+							Annotations: map[string]string{
+								api.AnnotationMinVRAMGB:   "24",
+								api.AnnotationSpotPolicy:  "preferred",
+								api.AnnotationCostProfile: "cheapest",
+							},
+						},
+						Spec: v1.PodSpec{
+							SchedulerName: "gsched",
+							Containers: []v1.Container{{
+								Name:  "vllm",
+								Image: "vllm/vllm-openai:latest",
+								Resources: v1.ResourceRequirements{
+									Limits:   v1.ResourceList{api.ResourceNvidiaGPU: q},
+									Requests: v1.ResourceList{api.ResourceNvidiaGPU: q},
+								},
+							}},
+						},
+					},
+				},
+			}
+			if err := r.Create(ctx, soloDep); err != nil {
+				t.Fatalf("creating solo-spillover deployment: %v", err)
+			}
+			soloPods, err := waitForScheduledPods(ctx, r, "app=solo-spillover", 1)
+			if err != nil {
+				t.Fatalf("waiting for solo-spillover pod: %v", err)
+			}
+			if soloPods[0].Spec.NodeName != "gpu-l4-od-1" {
+				t.Fatalf("expected solo-spillover to spill onto gpu-l4-od-1, got %s", soloPods[0].Spec.NodeName)
+			}
+
 			// Add a new cheap L4 Spot node ($0.28/GPU-hr).
 			spotNode := &v1.Node{
 				ObjectMeta: metav1.ObjectMeta{
@@ -295,6 +339,15 @@ func TestGSchedEndToEnd(t *testing.T) {
 			}
 			if len(events.Items) != 1 {
 				t.Fatalf("expected exactly 1 RebalanceEvicted event across 2 replicas, got %d", len(events.Items))
+			}
+
+			// Verify single-replica solo-spillover was NOT evicted and remains on gpu-l4-od-1.
+			var soloList v1.PodList
+			if err := r.List(ctx, &soloList, resources.WithLabelSelector("app=solo-spillover")); err != nil {
+				t.Fatalf("listing solo-spillover pods: %v", err)
+			}
+			if len(soloList.Items) != 1 || soloList.Items[0].Spec.NodeName != "gpu-l4-od-1" {
+				t.Fatalf("expected single-replica solo-spillover to remain on gpu-l4-od-1, got %+v", soloList.Items)
 			}
 			return ctx
 		}).

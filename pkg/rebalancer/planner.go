@@ -15,6 +15,10 @@ import (
 const (
 	ReasonCostSavings     = "cost-savings"
 	ReasonDefragmentation = "defragmentation"
+
+	// minReplicasForEviction prevents evicting single-replica services, which have no surge
+	// on Pod eviction and would suffer full downtime during LLM weight cold-starts.
+	minReplicasForEviction int32 = 2
 )
 
 // ClusterSnapshot is an immutable point-in-time view of cluster objects used by the planner.
@@ -362,7 +366,7 @@ func isReplicaSetFullyReady(rs *appsv1.ReplicaSet) bool {
 	if rs.Spec.Replicas != nil {
 		desired = *rs.Spec.Replicas
 	}
-	return desired > 0 && rs.Status.ReadyReplicas >= desired
+	return desired >= minReplicasForEviction && rs.Status.ReadyReplicas >= desired
 }
 
 func podStartTime(pod *v1.Pod) time.Time {

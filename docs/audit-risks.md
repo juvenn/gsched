@@ -9,7 +9,7 @@ This document tracks the top risks identified during the code & E2E audit of Pha
 | # | Severity | Issue | Status |
 | :---: | :--- | :--- | :--- |
 | 1 | Critical | Multi-replica `gsched` runs duplicate rebalancers (not leader-gated) | [x] Done |
-| 2 | High | Single-replica services suffer full downtime on eviction | [ ] Open |
+| 2 | High | Single-replica services suffer full downtime on eviction | [x] Done |
 | 3 | High | Planner ignores Taints, NodeAffinity, and CPU/Memory/Pod limits (ping-pong risk) | [ ] Open |
 | 4 | Medium-High | Permanently stuck `Pending` or crash-looping Pod freezes rebalancing silently | [ ] Open |
 | 5 | Medium | Cooldown is in-memory and keyed by `ReplicaSet` (lost on restart / bypassed on rollout) | [ ] Open |
@@ -39,9 +39,9 @@ This document tracks the top risks identified during the code & E2E audit of Pha
 - **Impact:** Eviction deletes the lone Pod before the ReplicaSet creates a replacement (no surge). Without a PDB, a single-replica LLM service is completely offline during multi-minute weight cold-starts.
 - **Why E2E missed it:** Scenario 6 uses 5 replicas and KWOK pods become Ready instantly.
 - **Remediation Plan:**
-  1. Add `GSCHED_MIN_REPLICAS` (default **`2`**).
-  2. Require `desired >= cfg.MinReplicas && rs.Status.ReadyReplicas >= desired` in `isReplicaSetFullyReady`.
-- **Verification:** Unit tests for `replicas: 1` vs `replicas: 2`, plus E2E assertion that a 1-replica spillover Deployment is **not** evicted.
+  1. Hardcode `minReplicasForEviction = 2` in [pkg/rebalancer/planner.go](../pkg/rebalancer/planner.go) (no extra env knob needed; services that require zero-downtime rebalancing should run >= 2 replicas).
+  2. Require `desired >= minReplicasForEviction && rs.Status.ReadyReplicas >= desired` in `isReplicaSetFullyReady`.
+- **Verification:** Unit tests for `replicas: 1` vs `replicas: 2`, plus E2E assertion in Scenario 6 that a 1-replica spillover Deployment (`solo-spillover`) is **not** evicted.
 
 ---
 

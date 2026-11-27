@@ -10,7 +10,7 @@ This document tracks the top risks identified during the code & E2E audit of Pha
 | :---: | :--- | :--- | :--- |
 | 1 | Critical | Multi-replica `gsched` runs duplicate rebalancers (not leader-gated) | [x] Done |
 | 2 | High | Single-replica services suffer full downtime on eviction | [x] Done |
-| 3 | High | Planner ignores Taints, NodeAffinity, and CPU/Memory/Pod limits (ping-pong risk) | [ ] Open |
+| 3 | High | Planner ignores Taints, NodeAffinity, and CPU/Memory/Pod limits (ping-pong risk) | [x] Done |
 | 4 | Medium-High | Permanently stuck `Pending` or crash-looping Pod freezes rebalancing silently | [ ] Open |
 | 5 | Medium | Cooldown is in-memory and keyed by `ReplicaSet` (lost on restart / bypassed on rollout) | [ ] Open |
 
@@ -50,11 +50,10 @@ This document tracks the top risks identified during the code & E2E audit of Pha
 - **Where:** [pkg/rebalancer/planner.go](../pkg/rebalancer/planner.go) only runs `plugin.MatchNode` and `plugin.ScoreNodes`.
 - **Impact:** The planner may evict a Pod targeting a cheaper node that the real scheduler rejects due to untolerated taints, `nodeSelector`/`nodeAffinity`, or insufficient CPU/memory/pod capacity—causing eviction ping-pong or `Pending` Pods.
 - **Why E2E missed it:** KWOK nodes have no taints, oversized CPU/RAM, and workloads set no affinity.
-- **Remediation Plan:** Reuse upstream Kubernetes helpers already in `go.mod` (zero new dependencies) inside `planner.go`:
-  1. **Taints & Tolerations:** `k8s.io/component-helpers/scheduling/corev1.FindMatchingUntoleratedTaint` (`NoSchedule` / `NoExecute`).
-  2. **NodeSelector & NodeAffinity:** `k8s.io/component-helpers/scheduling/corev1/nodeaffinity.GetRequiredNodeAffinity(pod).Match(node)`.
-  3. **CPU, Memory & Pod-count headroom:** Track `usedCPU`, `usedMem`, and `usedPods` per node alongside `usedGPUs`, verifying target nodes fit all non-GPU requests.
-- **Verification:** Unit tests for taints, nodeAffinity, and CPU/memory exhaustion + E2E test with a tainted cheaper Spot node (`dedicated=batch:NoSchedule`) verifying the Pod is not evicted.
+- **Remediation Plan:** Run real upstream `kube-scheduler` Filter plugins against a private scratch `cache.NewSnapshot` ([pkg/rebalancer/simulator.go](../pkg/rebalancer/simulator.go)) using `runtime.NewFramework` + `plugins.NewInTreeRegistry()` + `GPUScheduler`:
+  1. **Filters evaluated:** `NodeUnschedulable`, `NodeName`, `TaintToleration`, `NodeAffinity` (incl. `nodeSelector`), `NodeResourcesFit` (CPU/Memory/Pods/GPUs), `NodePorts`, `InterPodAffinity`, `PodTopologySpread`, and `GPUScheduler`.
+  2. **Multi-eviction reservation:** Reserve selected candidates directly on the scratch snapshot (`targetNI.AddPod`) and re-verify `canFitOnNode` for subsequent candidates in the same cycle.
+- **Verification:** Unit tests for taints/tolerations, `nodeSelector`/`nodeAffinity`, memory exhaustion, and `PodTopologySpread` (`maxSkew: 1`) + E2E test in [test/e2e/rebalancing_test.go](../test/e2e/rebalancing_test.go) with a tainted cheaper Spot node (`dedicated=batch:NoSchedule`) verifying no eviction/ping-pong.
 
 ---
 

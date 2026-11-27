@@ -9,6 +9,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"gsched/pkg/api"
 )
@@ -29,6 +30,9 @@ func testNode(name, model string, vram int, interconnect, tier, cost string, gpu
 		},
 		Status: v1.NodeStatus{
 			Allocatable: v1.ResourceList{
+				v1.ResourceCPU:        resource.MustParse("32"),
+				v1.ResourceMemory:     resource.MustParse("128Gi"),
+				v1.ResourcePods:       resource.MustParse("110"),
 				api.ResourceNvidiaGPU: *resource.NewQuantity(gpus, resource.DecimalSI),
 			},
 			Conditions: []v1.NodeCondition{
@@ -53,6 +57,7 @@ func testPod(name, nodeName, rsName string, gpus int64, age time.Duration, now t
 		ObjectMeta: metav1.ObjectMeta{
 			Name:              name,
 			Namespace:         "default",
+			UID:               types.UID("uid-" + name),
 			Annotations:       annotations,
 			CreationTimestamp: start,
 		},
@@ -270,6 +275,221 @@ func TestPlan(t *testing.T) {
 		}
 		if plan[0].ReplicaSetKey == plan[1].ReplicaSetKey {
 			t.Fatalf("expected at most 1 eviction per ReplicaSet, got %+v", plan)
+		}
+	})
+
+	t.Run("skips cheaper node with untolerated taint and allows when tolerated", func(t *testing.T) {
+		spot := testNode("gpu-l4-spot-tainted", "L4", 24, "pcie", "spot", "0.28", 4)
+		spot.Spec.Taints = []v1.Taint{{Key: "dedicated", Value: "batch", Effect: v1.TaintEffectNoSchedule}}
+
+		pod := testPod("llama-8b-1", "gpu-l4-od-1", "llama-8b-rs", 1, 10*time.Minute, now, spotPrefs)
+		snap := ClusterSnapshot{
+			Nodes:       []*v1.Node{testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4), spot},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("llama-8b-rs", 2, 2)},
+			Pods:        []*v1.Pod{pod},
+		}
+
+		if plan := Plan(now, baseCfg, snap, nil); len(plan) != 0 {
+			t.Fatalf("expected 0 evictions for untolerated tainted node, got %+v", plan)
+		}
+
+		pod.Spec.Tolerations = []v1.Toleration{{Key: "dedicated", Operator: v1.TolerationOpEqual, Value: "batch", Effect: v1.TaintEffectNoSchedule}}
+		if plan := Plan(now, baseCfg, snap, nil); len(plan) != 1 || plan[0].ToNode != "gpu-l4-spot-tainted" {
+			t.Fatalf("expected eviction to gpu-l4-spot-tainted once tolerated, got %+v", plan)
+		}
+	})
+
+	t.Run("respects nodeSelector and required nodeAffinity", func(t *testing.T) {
+		spot := testNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.28", 4)
+		spot.Labels["pool"] = "batch"
+
+		od := testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4)
+		od.Labels["pool"] = "online"
+
+		pod := testPod("llama-8b-1", "gpu-l4-od-1", "llama-8b-rs", 1, 10*time.Minute, now, spotPrefs)
+		pod.Spec.NodeSelector = map[string]string{"pool": "online"}
+
+		snap := ClusterSnapshot{
+			Nodes:       []*v1.Node{od, spot},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("llama-8b-rs", 2, 2)},
+			Pods:        []*v1.Pod{pod},
+		}
+
+		if plan := Plan(now, baseCfg, snap, nil); len(plan) != 0 {
+			t.Fatalf("expected 0 evictions when nodeSelector does not match target node, got %+v", plan)
+		}
+
+		spot.Labels["pool"] = "online"
+		if plan := Plan(now, baseCfg, snap, nil); len(plan) != 1 || plan[0].ToNode != "gpu-l4-spot-2" {
+			t.Fatalf("expected eviction once target node matches nodeSelector, got %+v", plan)
+		}
+	})
+
+	t.Run("skips cheaper node with insufficient memory despite free GPUs", func(t *testing.T) {
+		spot := testNode("gpu-l4-spot-lowmem", "L4", 24, "pcie", "spot", "0.28", 4)
+		spot.Status.Allocatable[v1.ResourceMemory] = resource.MustParse("16Gi")
+
+		pod := testPod("llama-8b-1", "gpu-l4-od-1", "llama-8b-rs", 1, 10*time.Minute, now, spotPrefs)
+		pod.Spec.Containers[0].Resources.Requests[v1.ResourceMemory] = resource.MustParse("32Gi")
+
+		snap := ClusterSnapshot{
+			Nodes:       []*v1.Node{testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4), spot},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("llama-8b-rs", 2, 2)},
+			Pods:        []*v1.Pod{pod},
+		}
+
+		if plan := Plan(now, baseCfg, snap, nil); len(plan) != 0 {
+			t.Fatalf("expected 0 evictions when target node lacks memory, got %+v", plan)
+		}
+	})
+
+	t.Run("respects PodTopologySpread DoNotSchedule across zones", func(t *testing.T) {
+		spotZoneA := testNode("gpu-l4-spot-a", "L4", 24, "pcie", "spot", "0.28", 4)
+		spotZoneA.Labels["topology.kubernetes.io/zone"] = "us-east-1a"
+
+		odZoneB := testNode("gpu-l4-od-b", "L4", 24, "pcie", "on-demand", "0.70", 4)
+		odZoneB.Labels["topology.kubernetes.io/zone"] = "us-east-1b"
+
+		spread := []v1.TopologySpreadConstraint{{
+			MaxSkew:           1,
+			TopologyKey:       "topology.kubernetes.io/zone",
+			WhenUnsatisfiable: v1.DoNotSchedule,
+			LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": "llama-spread"}},
+		}}
+
+		podA := testPod("llama-a", "gpu-l4-spot-a", "llama-spread-rs", 1, 10*time.Minute, now, spotPrefs)
+		podA.Labels = map[string]string{"app": "llama-spread"}
+		podA.Spec.TopologySpreadConstraints = spread
+
+		podB := testPod("llama-b", "gpu-l4-od-b", "llama-spread-rs", 1, 10*time.Minute, now, spotPrefs)
+		podB.Labels = map[string]string{"app": "llama-spread"}
+		podB.Spec.TopologySpreadConstraints = spread
+
+		snap := ClusterSnapshot{
+			Nodes:       []*v1.Node{spotZoneA, odZoneB},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("llama-spread-rs", 2, 2)},
+			Pods:        []*v1.Pod{podA, podB},
+		}
+
+		// Moving podB from zone-b to zone-a would make skew = 2 - 0 = 2 > maxSkew(1).
+		if plan := Plan(now, baseCfg, snap, nil); len(plan) != 0 {
+			t.Fatalf("expected 0 evictions due to PodTopologySpread maxSkew=1, got %+v", plan)
+		}
+	})
+
+	t.Run("reserves non-GPU memory across multiple candidates in one cycle", func(t *testing.T) {
+		// Target Spot node has 4 free GPUs, but only 48Gi RAM.
+		// Two ReplicaSets each have a 32Gi-RAM pod on expensive on-demand -> only 1 fits on Spot!
+		cfg := baseCfg
+		cfg.MaxEvictionsPercent = 50 // budget >= 2
+
+		spot := testNode("gpu-l4-spot-48g", "L4", 24, "pcie", "spot", "0.28", 4)
+		spot.Status.Allocatable[v1.ResourceMemory] = resource.MustParse("48Gi")
+
+		od := testNode("gpu-l4-od-big", "L4", 24, "pcie", "on-demand", "0.70", 8)
+		od.Status.Allocatable[v1.ResourceMemory] = resource.MustParse("256Gi")
+
+		p1 := testPod("rs1-a", "gpu-l4-od-big", "rs-1", 1, 10*time.Minute, now, spotPrefs)
+		p1.Spec.Containers[0].Resources.Requests[v1.ResourceMemory] = resource.MustParse("32Gi")
+		p2 := testPod("rs2-a", "gpu-l4-od-big", "rs-2", 1, 10*time.Minute, now, spotPrefs)
+		p2.Spec.Containers[0].Resources.Requests[v1.ResourceMemory] = resource.MustParse("32Gi")
+
+		snap := ClusterSnapshot{
+			Nodes:       []*v1.Node{od, spot},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("rs-1", 2, 2), testRS("rs-2", 2, 2)},
+			Pods:        []*v1.Pod{p1, p2},
+		}
+
+		plan := Plan(now, cfg, snap, nil)
+		if len(plan) != 1 {
+			t.Fatalf("expected memory reservation to cap evictions to 1, got %d: %+v", len(plan), plan)
+		}
+	})
+
+	t.Run("respects cross-namespace PodAntiAffinity with namespaceSelector", func(t *testing.T) {
+		spot := testNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.28", 4)
+		spot.Labels["kubernetes.io/hostname"] = "gpu-l4-spot-2"
+
+		od := testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4)
+		od.Labels["kubernetes.io/hostname"] = "gpu-l4-od-1"
+
+		// Conflicting pod running on gpu-l4-spot-2 in a different namespace ("other-ns").
+		blocker := testPod("blocker", "gpu-l4-spot-2", "", 1, 10*time.Minute, now, nil)
+		blocker.Namespace = "other-ns"
+		blocker.Labels = map[string]string{"conflict": "true"}
+
+		pod := testPod("llama-8b-1", "gpu-l4-od-1", "llama-8b-rs", 1, 10*time.Minute, now, spotPrefs)
+		pod.Spec.Affinity = &v1.Affinity{
+			PodAntiAffinity: &v1.PodAntiAffinity{
+				RequiredDuringSchedulingIgnoredDuringExecution: []v1.PodAffinityTerm{{
+					TopologyKey:       "kubernetes.io/hostname",
+					NamespaceSelector: &metav1.LabelSelector{}, // all namespaces
+					LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"conflict": "true"}},
+				}},
+			},
+		}
+
+		snap := ClusterSnapshot{
+			Nodes:       []*v1.Node{od, spot},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("llama-8b-rs", 2, 2)},
+			Pods:        []*v1.Pod{pod, blocker},
+			Namespaces: []*v1.Namespace{
+				{ObjectMeta: metav1.ObjectMeta{Name: "default"}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "other-ns"}},
+			},
+		}
+
+		if plan := Plan(now, baseCfg, snap, nil); len(plan) != 0 {
+			t.Fatalf("expected 0 evictions due to cross-namespace PodAntiAffinity, got %+v", plan)
+		}
+	})
+
+	t.Run("removes evicted pod from source node during multi-eviction PodTopologySpread reservation", func(t *testing.T) {
+		// 3 zones with maxSkew=1 across pods sharing tier=llm:
+		// zone-a (new cheap Spot): 0 pods
+		// zone-b (expensive OD):   2 pods (rs-1, rs-2)
+		// zone-c (expensive OD):   1 pod  (rs-3)
+		// Moving 1 pod from zone-b to zone-a yields (1, 1, 1) -> valid.
+		// Moving a 2nd pod from zone-b to zone-a in the same cycle would yield (2, 0, 1) -> skew 2 > 1 -> must be blocked!
+		cfg := baseCfg
+		cfg.MaxEvictionsPercent = 100
+
+		spotA := testNode("gpu-l4-spot-a", "L4", 24, "pcie", "spot", "0.28", 4)
+		spotA.Labels["topology.kubernetes.io/zone"] = "zone-a"
+
+		odB := testNode("gpu-l4-od-b", "L4", 24, "pcie", "on-demand", "0.70", 4)
+		odB.Labels["topology.kubernetes.io/zone"] = "zone-b"
+
+		odC := testNode("gpu-l4-od-c", "L4", 24, "pcie", "on-demand", "0.70", 4)
+		odC.Labels["topology.kubernetes.io/zone"] = "zone-c"
+
+		spread := []v1.TopologySpreadConstraint{{
+			MaxSkew:           1,
+			TopologyKey:       "topology.kubernetes.io/zone",
+			WhenUnsatisfiable: v1.DoNotSchedule,
+			LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"tier": "llm"}},
+		}}
+
+		makeSpreadPod := func(name, node, rs string) *v1.Pod {
+			p := testPod(name, node, rs, 1, 10*time.Minute, now, spotPrefs)
+			p.Labels = map[string]string{"tier": "llm"}
+			p.Spec.TopologySpreadConstraints = spread
+			return p
+		}
+
+		snap := ClusterSnapshot{
+			Nodes:       []*v1.Node{spotA, odB, odC},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("rs-1", 2, 2), testRS("rs-2", 2, 2), testRS("rs-3", 2, 2)},
+			Pods: []*v1.Pod{
+				makeSpreadPod("p1", "gpu-l4-od-b", "rs-1"),
+				makeSpreadPod("p2", "gpu-l4-od-b", "rs-2"),
+				makeSpreadPod("p3", "gpu-l4-od-c", "rs-3"),
+			},
+		}
+
+		plan := Plan(now, cfg, snap, nil)
+		if len(plan) != 1 || plan[0].FromNode != "gpu-l4-od-b" || plan[0].ToNode != "gpu-l4-spot-a" {
+			t.Fatalf("expected exactly 1 eviction from gpu-l4-od-b to gpu-l4-spot-a without violating maxSkew=1, got %d: %+v", len(plan), plan)
 		}
 	})
 }

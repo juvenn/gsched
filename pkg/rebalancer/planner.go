@@ -7,6 +7,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/klog/v2"
 
 	"gsched/pkg/api"
 	"gsched/pkg/plugin"
@@ -26,6 +27,7 @@ type ClusterSnapshot struct {
 	Nodes       []*v1.Node
 	Pods        []*v1.Pod
 	ReplicaSets []*appsv1.ReplicaSet
+	Namespaces  []*v1.Namespace
 }
 
 // EvictionCandidate describes a single Pod selected for safe rebalancing eviction.
@@ -45,13 +47,6 @@ type gpuNodeState struct {
 	gpu       *api.NodeGPUInfo
 	totalGPUs int64
 	usedGPUs  int64
-}
-
-func (n *gpuNodeState) freeGPUs() int64 {
-	if n.totalGPUs <= n.usedGPUs {
-		return 0
-	}
-	return n.totalGPUs - n.usedGPUs
 }
 
 // Plan evaluates the cluster snapshot and returns an ordered list of safe eviction candidates
@@ -131,7 +126,15 @@ func Plan(now time.Time, cfg Config, snap ClusterSnapshot, lastEvicted map[strin
 		rsMap[rs.Namespace+"/"+rs.Name] = rs
 	}
 
-	// 4. Evaluate each eligible Running gsched GPU pod.
+	// 4. Evaluate each eligible Running gsched GPU pod, lazily building the Filter simulator
+	// only if at least one pod passes the cheap eligibility gates.
+	var sim *filterSimulator
+	defer func() {
+		if sim != nil {
+			sim.Close()
+		}
+	}()
+
 	var candidates []EvictionCandidate
 	for _, pod := range snap.Pods {
 		if isTerminalPod(pod) || pod.DeletionTimestamp != nil || pod.Status.Phase != v1.PodRunning || !isPodReady(pod) {
@@ -173,7 +176,16 @@ func Plan(now time.Time, cfg Config, snap ClusterSnapshot, lastEvicted map[strin
 			continue
 		}
 
-		cand, found := bestTargetForPod(pod, rsKey, req, currentNode, gpuNodes, cfg)
+		if sim == nil {
+			var err error
+			sim, err = newFilterSimulator(snap)
+			if err != nil {
+				klog.ErrorS(err, "Failed to build filter simulator; skipping rebalance cycle")
+				return nil
+			}
+		}
+
+		cand, found := bestTargetForPod(pod, rsKey, req, currentNode, gpuNodes, sim, cfg)
 		if found {
 			candidates = append(candidates, cand)
 		}
@@ -183,7 +195,7 @@ func Plan(now time.Time, cfg Config, snap ClusterSnapshot, lastEvicted map[strin
 		return nil
 	}
 
-	// 5. Sort deterministically: highest hourly dollar savings first, then defrag, then pod key.
+	// 6. Sort deterministically: highest hourly dollar savings first, then defrag, then pod key.
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].HourlySavingsUSD != candidates[j].HourlySavingsUSD {
 			return candidates[i].HourlySavingsUSD > candidates[j].HourlySavingsUSD
@@ -194,12 +206,7 @@ func Plan(now time.Time, cfg Config, snap ClusterSnapshot, lastEvicted map[strin
 		return podKey(candidates[i].Pod) < podKey(candidates[j].Pod)
 	})
 
-	// 6. Greedily pick up to remainingBudget, at most 1 per ReplicaSet, with virtual GPU slot reservation.
-	reservedFreeGPUs := make(map[string]int64, len(gpuNodes))
-	for name, n := range gpuNodes {
-		reservedFreeGPUs[name] = n.freeGPUs()
-	}
-
+	// 7. Greedily pick up to remainingBudget, at most 1 per ReplicaSet, reserving target capacity in the simulator.
 	evictedRS := make(map[string]bool)
 	var selected []EvictionCandidate
 	for _, cand := range candidates {
@@ -209,10 +216,10 @@ func Plan(now time.Time, cfg Config, snap ClusterSnapshot, lastEvicted map[strin
 		if evictedRS[cand.ReplicaSetKey] {
 			continue
 		}
-		if reservedFreeGPUs[cand.ToNode] < cand.RequestedGPUs {
+		if !sim.canFitOnNode(cand.Pod, cand.FromNode, cand.ToNode) {
 			continue
 		}
-		reservedFreeGPUs[cand.ToNode] -= cand.RequestedGPUs
+		sim.reservePod(cand.Pod, cand.FromNode, cand.ToNode)
 		evictedRS[cand.ReplicaSetKey] = true
 		selected = append(selected, cand)
 	}
@@ -226,8 +233,14 @@ func bestTargetForPod(
 	req *api.PodGPURequirements,
 	currentNode *gpuNodeState,
 	gpuNodes map[string]*gpuNodeState,
+	sim *filterSimulator,
 	cfg Config,
 ) (EvictionCandidate, bool) {
+	feasible := sim.feasibleNodes(pod, currentNode.node.Name, gpuNodes)
+	if len(feasible) == 0 {
+		return EvictionCandidate{}, false
+	}
+
 	// Simulate GPUScheduler's exact scoring across currentNode (as if pod were rescheduled) + eligible target nodes.
 	currentUsedWithoutPod := currentNode.usedGPUs - req.RequestedGPUs
 	if currentUsedWithoutPod < 0 {
@@ -243,15 +256,12 @@ func bestTargetForPod(
 		},
 	}
 
-	eligibleTargets := make([]*gpuNodeState, 0, len(gpuNodes))
+	eligibleTargets := make([]*gpuNodeState, 0, len(feasible))
 	for _, candidate := range gpuNodes {
 		if candidate.node.Name == currentNode.node.Name {
 			continue
 		}
-		if candidate.freeGPUs() < req.RequestedGPUs {
-			continue
-		}
-		if ok, _ := plugin.MatchNode(req, candidate.gpu); !ok {
+		if !feasible[candidate.node.Name] {
 			continue
 		}
 		eligibleTargets = append(eligibleTargets, candidate)

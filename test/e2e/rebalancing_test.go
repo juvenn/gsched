@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -124,5 +125,84 @@ func TestRebalancing(t *testing.T) {
 		}).
 		Feature()
 
-	testenv.Test(t, costRebalanceAndSingleReplicaGuard)
+	taintedSpotGuard := features.New("No Eviction Ping-Pong to Tainted Cheaper Spot Node").
+		Setup(func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
+			r := cfg.Client().Resources()
+
+			// Deploy 5-replica workload: 4 pack onto gpu-l4-spot-1, 1 spills to gpu-l4-od-1.
+			dep := makeGPUDeployment("rebal-taint-guard", 5, 1, spotPrefs)
+			if err := r.Create(ctx, dep); err != nil {
+				t.Fatalf("creating rebal-taint-guard deployment: %v", err)
+			}
+			pods, err := waitForScheduledPods(ctx, r, "app=rebal-taint-guard", 5)
+			if err != nil {
+				t.Fatalf("waiting for rebal-taint-guard pods: %v", err)
+			}
+			counts := make(map[string]int)
+			for _, p := range pods {
+				counts[p.Spec.NodeName]++
+			}
+			if counts["gpu-l4-spot-1"] != 4 || counts["gpu-l4-od-1"] != 1 {
+				t.Fatalf("expected initial placement 4 on gpu-l4-spot-1 and 1 on gpu-l4-od-1, got %v", counts)
+			}
+
+			// Add a cheaper L4 Spot node tainted with dedicated=batch:NoSchedule (untolerated by workload).
+			taintedSpot := makeKWOKGPUNode("gpu-l4-spot-tainted", "L4", 24, "pcie", "spot", "0.28", 4)
+			taintedSpot.Spec.Taints = []v1.Taint{{
+				Key:    "dedicated",
+				Value:  "batch",
+				Effect: v1.TaintEffectNoSchedule,
+			}}
+			if err := r.Create(ctx, taintedSpot); err != nil {
+				t.Fatalf("creating gpu-l4-spot-tainted: %v", err)
+			}
+			return ctx
+		}).
+		Assess("does not evict spillover pod when the only cheaper Spot node has an untolerated taint", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
+			r := cfg.Client().Resources()
+
+			// Wait across ~2 rebalance intervals (GSCHED_REBALANCE_INTERVAL=2s) to ensure no eviction occurs.
+			time.Sleep(5 * time.Second)
+
+			var list v1.PodList
+			if err := r.List(ctx, &list, resources.WithLabelSelector("app=rebal-taint-guard")); err != nil {
+				t.Fatalf("listing rebal-taint-guard pods: %v", err)
+			}
+			counts := make(map[string]int)
+			for _, p := range list.Items {
+				if p.DeletionTimestamp == nil && p.Spec.NodeName != "" {
+					counts[p.Spec.NodeName]++
+				}
+			}
+			if counts["gpu-l4-od-1"] != 1 || counts["gpu-l4-spot-1"] != 4 || counts["gpu-l4-spot-tainted"] != 0 {
+				t.Fatalf("expected spillover pod to stay on gpu-l4-od-1 without moving to tainted node, got %v", counts)
+			}
+
+			var events v1.EventList
+			if err := r.List(ctx, &events, resources.WithFieldSelector("reason=RebalanceEvicted")); err != nil {
+				t.Fatalf("listing RebalanceEvicted events: %v", err)
+			}
+			for _, e := range events.Items {
+				if e.InvolvedObject.Kind == "Pod" && strings.HasPrefix(e.InvolvedObject.Name, "rebal-taint-guard") {
+					t.Fatalf("expected 0 RebalanceEvicted events for rebal-taint-guard, found %s", e.InvolvedObject.Name)
+				}
+			}
+			return ctx
+		}).
+		Teardown(func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
+			r := cfg.Client().Resources()
+			if err := deleteIfExists(ctx, r, &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "rebal-taint-guard", Namespace: "default"}}); err != nil {
+				t.Fatalf("deleting rebal-taint-guard: %v", err)
+			}
+			if err := waitForNoPods(ctx, r, "app=rebal-taint-guard"); err != nil {
+				t.Fatalf("waiting for rebal-taint-guard cleanup: %v", err)
+			}
+			if err := deleteIfExists(ctx, r, &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-l4-spot-tainted"}}); err != nil {
+				t.Fatalf("deleting gpu-l4-spot-tainted: %v", err)
+			}
+			return ctx
+		}).
+		Feature()
+
+	testenv.Test(t, costRebalanceAndSingleReplicaGuard, taintedSpotGuard)
 }

@@ -43,6 +43,7 @@ type Runner struct {
 	podLister   corelisters.PodLister
 	nodeLister  corelisters.NodeLister
 	rsLister    appslisters.ReplicaSetLister
+	nsLister    corelisters.NamespaceLister
 	recorder    events.EventRecorder
 	synced      []cache.InformerSynced
 	now         func() time.Time
@@ -114,6 +115,7 @@ func startRunner(
 	podInformer := informerFactory.Core().V1().Pods()
 	nodeInformer := informerFactory.Core().V1().Nodes()
 	rsInformer := informerFactory.Apps().V1().ReplicaSets()
+	nsInformer := informerFactory.Core().V1().Namespaces()
 
 	if cfg.LeaderElect {
 		cfg.LeaderIdentity = uniqueLeaderIdentity(cfg.LeaderIdentity)
@@ -126,11 +128,13 @@ func startRunner(
 		podLister:   podInformer.Lister(),
 		nodeLister:  nodeInformer.Lister(),
 		rsLister:    rsInformer.Lister(),
+		nsLister:    nsInformer.Lister(),
 		recorder:    recorder,
 		synced: []cache.InformerSynced{
 			podInformer.Informer().HasSynced,
 			nodeInformer.Informer().HasSynced,
 			rsInformer.Informer().HasSynced,
+			nsInformer.Informer().HasSynced,
 		},
 		now:         time.Now,
 		lastEvicted: make(map[string]time.Time),
@@ -302,12 +306,20 @@ func (r *Runner) RunOnce(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listing replicasets: %w", err)
 	}
+	var namespaces []*v1.Namespace
+	if r.nsLister != nil {
+		namespaces, err = r.nsLister.List(labels.Everything())
+		if err != nil {
+			return fmt.Errorf("listing namespaces: %w", err)
+		}
+	}
 
 	now := r.now()
 	plan := Plan(now, r.cfg, ClusterSnapshot{
 		Nodes:       nodes,
 		Pods:        pods,
 		ReplicaSets: replicaSets,
+		Namespaces:  namespaces,
 	}, r.snapshotLastEvicted())
 
 	if len(plan) == 0 {

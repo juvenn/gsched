@@ -492,4 +492,68 @@ func TestPlan(t *testing.T) {
 			t.Fatalf("expected exactly 1 eviction from gpu-l4-od-b to gpu-l4-spot-a without violating maxSkew=1, got %d: %+v", len(plan), plan)
 		}
 	})
+
+	t.Run("stale Pending GPU pod beyond PendingGracePeriod does not freeze rebalancing", func(t *testing.T) {
+		stalePending := testPod("stuck-vram", "", "rs-broken", 1, 15*time.Minute, now, spotPrefs)
+		stalePending.Status.Phase = v1.PodPending
+		stalePending.Status.Conditions = nil
+
+		snap := ClusterSnapshot{
+			Nodes: []*v1.Node{
+				testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4),
+				testNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.28", 4),
+			},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("llama-8b-rs", 2, 2), testRS("rs-broken", 2, 0)},
+			Pods: []*v1.Pod{
+				testPod("llama-8b-1", "gpu-l4-od-1", "llama-8b-rs", 1, 10*time.Minute, now, spotPrefs),
+				stalePending,
+			},
+		}
+
+		plan := Plan(now, baseCfg, snap, nil)
+		if len(plan) != 1 || plan[0].Pod.Name != "llama-8b-1" || plan[0].ToNode != "gpu-l4-spot-2" {
+			t.Fatalf("expected stale Pending pod not to block healthy rebalancing, got %+v", plan)
+		}
+	})
+
+	t.Run("CrashLoopBackOff and stale unready pods do not exhaust in-flight disruption budget", func(t *testing.T) {
+		crashPod := testPod("broken-crash", "gpu-l4-od-1", "rs-crash", 1, 2*time.Minute, now, spotPrefs)
+		crashPod.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionFalse}}
+		crashPod.Status.ContainerStatuses = []v1.ContainerStatus{{
+			Name:  "vllm",
+			State: v1.ContainerState{Waiting: &v1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+		}}
+
+		staleUnready := testPod("stale-unready", "gpu-l4-od-1", "rs-stale", 1, 20*time.Minute, now, spotPrefs)
+		staleUnready.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionFalse}}
+
+		staleTerminating := testPod("stale-terminating", "gpu-l4-od-1", "rs-term", 1, 30*time.Minute, now, spotPrefs)
+		delTime := metav1.NewTime(now.Add(-20 * time.Minute))
+		staleTerminating.DeletionTimestamp = &delTime
+
+		snap := ClusterSnapshot{
+			Nodes: []*v1.Node{
+				testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4),
+				testNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.28", 4),
+			},
+			ReplicaSets: []*appsv1.ReplicaSet{
+				testRS("llama-8b-rs", 2, 2),
+				testRS("rs-crash", 2, 1),
+				testRS("rs-stale", 2, 1),
+				testRS("rs-term", 2, 1),
+			},
+			Pods: []*v1.Pod{
+				testPod("llama-8b-1", "gpu-l4-od-1", "llama-8b-rs", 1, 10*time.Minute, now, spotPrefs),
+				crashPod,
+				staleUnready,
+				staleTerminating,
+			},
+		}
+
+		// Cluster has 4 GPU pods -> budget=1. None of crashPod, staleUnready, or staleTerminating should consume it.
+		plan := Plan(now, baseCfg, snap, nil)
+		if len(plan) != 1 || plan[0].Pod.Name != "llama-8b-1" {
+			t.Fatalf("expected healthy pod to rebalance despite CrashLoopBackOff, stale unready, and stale terminating pods, got %+v", plan)
+		}
+	})
 }

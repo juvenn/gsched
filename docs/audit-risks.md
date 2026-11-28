@@ -11,7 +11,7 @@ This document tracks the top risks identified during the code & E2E audit of Pha
 | 1 | Critical | Multi-replica `gsched` runs duplicate rebalancers (not leader-gated) | [x] Done |
 | 2 | High | Single-replica services suffer full downtime on eviction | [x] Done |
 | 3 | High | Planner ignores Taints, NodeAffinity, and CPU/Memory/Pod limits (ping-pong risk) | [x] Done |
-| 4 | Medium-High | Permanently stuck `Pending` or crash-looping Pod freezes rebalancing silently | [ ] Open |
+| 4 | Medium-High | Permanently stuck `Pending` or crash-looping Pod freezes rebalancing silently | [x] Done |
 | 5 | Medium | Cooldown is in-memory and keyed by `ReplicaSet` (lost on restart / bypassed on rollout) | [ ] Open |
 
 ---

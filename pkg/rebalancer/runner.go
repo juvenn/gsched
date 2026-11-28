@@ -146,6 +146,7 @@ func startRunner(
 		"minPodAge", cfg.MinPodAge,
 		"maxEvictionsPercent", cfg.MaxEvictionsPercent,
 		"cooldown", cfg.Cooldown,
+		"pendingGracePeriod", cfg.PendingGracePeriod,
 		"defragmentSingleGPU", cfg.DefragmentSingleGPU,
 		"dryRun", cfg.DryRun,
 		"leaderElect", cfg.LeaderElect,

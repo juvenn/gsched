@@ -204,5 +204,90 @@ func TestRebalancing(t *testing.T) {
 		}).
 		Feature()
 
-	testenv.Test(t, costRebalanceAndSingleReplicaGuard, taintedSpotGuard)
+	stalePendingDoesNotFreeze := features.New("Stale Pending Pod Does Not Freeze Rebalancing").
+		Setup(func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
+			r := cfg.Client().Resources()
+
+			// 1. Create a permanently unschedulable GPU pod (impossible VRAM).
+			stuckPod := makeGPUPod("stuck-vram-e2e", "stuck-vram-e2e", 1, map[string]string{
+				api.AnnotationMinVRAMGB: "160",
+			})
+			if err := r.Create(ctx, stuckPod); err != nil {
+				t.Fatalf("creating stuck-vram-e2e pod: %v", err)
+			}
+
+			// 2. Deploy 5-replica workload: 4 on gpu-l4-spot-1, 1 spillover on gpu-l4-od-1.
+			dep := makeGPUDeployment("rebal-stale-pending", 5, 1, spotPrefs)
+			if err := r.Create(ctx, dep); err != nil {
+				t.Fatalf("creating rebal-stale-pending deployment: %v", err)
+			}
+			pods, err := waitForScheduledPods(ctx, r, "app=rebal-stale-pending", 5)
+			if err != nil {
+				t.Fatalf("waiting for rebal-stale-pending pods: %v", err)
+			}
+			counts := make(map[string]int)
+			for _, p := range pods {
+				counts[p.Spec.NodeName]++
+			}
+			if counts["gpu-l4-spot-1"] != 4 || counts["gpu-l4-od-1"] != 1 {
+				t.Fatalf("expected initial placement 4 on gpu-l4-spot-1 and 1 on gpu-l4-od-1, got %v", counts)
+			}
+
+			// 3. Add a new cheap L4 Spot node ($0.28/GPU-hr).
+			spotNode := makeKWOKGPUNode("gpu-l4-spot-3", "L4", 24, "pcie", "spot", "0.28", 4)
+			if err := r.Create(ctx, spotNode); err != nil {
+				t.Fatalf("creating gpu-l4-spot-3: %v", err)
+			}
+			return ctx
+		}).
+		Assess("rebalances healthy workload once stuck Pending pod ages past PendingGracePeriod", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
+			r := cfg.Client().Resources()
+			err := wait.For(func(ctx context.Context) (bool, error) {
+				var list v1.PodList
+				if err := r.List(ctx, &list, resources.WithLabelSelector("app=rebal-stale-pending")); err != nil {
+					return false, err
+				}
+				counts := make(map[string]int)
+				for _, p := range list.Items {
+					if p.DeletionTimestamp == nil && p.Spec.NodeName != "" {
+						counts[p.Spec.NodeName]++
+					}
+				}
+				return counts["gpu-l4-od-1"] == 0 && counts["gpu-l4-spot-1"] == 4 && counts["gpu-l4-spot-3"] == 1, nil
+			}, wait.WithTimeout(30*time.Second), wait.WithInterval(300*time.Millisecond))
+			if err != nil {
+				t.Fatalf("expected rebal-stale-pending to rebalance despite stale Pending pod: %v", err)
+			}
+
+			var stuck v1.Pod
+			if err := r.Get(ctx, "stuck-vram-e2e", "default", &stuck); err != nil {
+				t.Fatalf("getting stuck-vram-e2e: %v", err)
+			}
+			if stuck.Status.Phase != v1.PodPending {
+				t.Fatalf("expected stuck-vram-e2e to remain Pending, got %s", stuck.Status.Phase)
+			}
+			return ctx
+		}).
+		Teardown(func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
+			r := cfg.Client().Resources()
+			if err := deleteIfExists(ctx, r, &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "stuck-vram-e2e", Namespace: "default"}}); err != nil {
+				t.Fatalf("deleting stuck-vram-e2e: %v", err)
+			}
+			if err := deleteIfExists(ctx, r, &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "rebal-stale-pending", Namespace: "default"}}); err != nil {
+				t.Fatalf("deleting rebal-stale-pending: %v", err)
+			}
+			if err := waitForNoPods(ctx, r, "app=rebal-stale-pending"); err != nil {
+				t.Fatalf("waiting for rebal-stale-pending cleanup: %v", err)
+			}
+			if err := waitForNoPods(ctx, r, "app=stuck-vram-e2e"); err != nil {
+				t.Fatalf("waiting for stuck-vram-e2e cleanup: %v", err)
+			}
+			if err := deleteIfExists(ctx, r, &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-l4-spot-3"}}); err != nil {
+				t.Fatalf("deleting gpu-l4-spot-3: %v", err)
+			}
+			return ctx
+		}).
+		Feature()
+
+	testenv.Test(t, costRebalanceAndSingleReplicaGuard, taintedSpotGuard, stalePendingDoesNotFreeze)
 }

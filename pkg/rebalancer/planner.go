@@ -59,6 +59,7 @@ func Plan(now time.Time, cfg Config, snap ClusterSnapshot, lastEvicted map[strin
 	// 1. Inspect all active gsched GPU pods for rollout gates & cluster disruption budget.
 	var totalGPUPods int
 	var inFlightUnready int
+	var sampleUnreadyPod string
 	usedGPUsByNode := make(map[string]int64)
 
 	for _, pod := range snap.Pods {
@@ -74,14 +75,26 @@ func Plan(now time.Time, cfg Config, snap ClusterSnapshot, lastEvicted map[strin
 			continue
 		}
 
-		// Pause the entire cycle if any gsched GPU pod is Pending (active rollout / scale-up).
+		// Pause the cycle only for freshly Pending GPU pods (active rollout / scale-up).
+		// Chronically stuck or image-failing Pending pods do not freeze cluster-wide rebalancing.
 		if pod.Spec.NodeName == "" || pod.Status.Phase == v1.PodPending {
-			return nil
+			if isFreshPendingPod(pod, now, cfg.PendingGracePeriod) {
+				klog.InfoS("Pausing GPU rebalance cycle: fresh Pending GPU pod detected",
+					"pod", podKey(pod),
+					"age", podCreationAge(pod, now).Round(time.Second),
+					"pendingGracePeriod", cfg.PendingGracePeriod,
+				)
+				return nil
+			}
+			continue
 		}
 
 		totalGPUPods++
-		if pod.DeletionTimestamp != nil || !isPodReady(pod) {
+		if isInFlightUnreadyPod(pod, now, cfg.PendingGracePeriod) {
 			inFlightUnready++
+			if sampleUnreadyPod == "" {
+				sampleUnreadyPod = podKey(pod)
+			}
 		}
 	}
 
@@ -95,6 +108,11 @@ func Plan(now time.Time, cfg Config, snap ClusterSnapshot, lastEvicted map[strin
 	}
 	remainingBudget := budget - inFlightUnready
 	if remainingBudget <= 0 {
+		klog.InfoS("Skipping GPU rebalance cycle: cluster disruption budget exhausted",
+			"budget", budget,
+			"inFlightUnready", inFlightUnready,
+			"samplePod", sampleUnreadyPod,
+		)
 		return nil
 	}
 
@@ -339,6 +357,49 @@ func bestTargetForPod(
 
 func isTerminalPod(pod *v1.Pod) bool {
 	return pod.Status.Phase == v1.PodSucceeded || pod.Status.Phase == v1.PodFailed
+}
+
+func isFreshPendingPod(pod *v1.Pod, now time.Time, grace time.Duration) bool {
+	if grace <= 0 || isChronicallyFailingPod(pod) {
+		return false
+	}
+	return podCreationAge(pod, now) < grace
+}
+
+func isInFlightUnreadyPod(pod *v1.Pod, now time.Time, grace time.Duration) bool {
+	if grace <= 0 {
+		return false
+	}
+	if pod.DeletionTimestamp != nil {
+		return now.Sub(pod.DeletionTimestamp.Time) < grace
+	}
+	if isPodReady(pod) || isChronicallyFailingPod(pod) {
+		return false
+	}
+	return now.Sub(podStartTime(pod)) < grace
+}
+
+func isChronicallyFailingPod(pod *v1.Pod) bool {
+	check := func(statuses []v1.ContainerStatus) bool {
+		for _, cs := range statuses {
+			if cs.State.Waiting == nil {
+				continue
+			}
+			switch cs.State.Waiting.Reason {
+			case "CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "InvalidImageName", "CreateContainerConfigError", "CreateContainerError":
+				return true
+			}
+		}
+		return false
+	}
+	return check(pod.Status.InitContainerStatuses) || check(pod.Status.ContainerStatuses)
+}
+
+func podCreationAge(pod *v1.Pod, now time.Time) time.Duration {
+	if pod.CreationTimestamp.IsZero() {
+		return 0
+	}
+	return now.Sub(pod.CreationTimestamp.Time)
 }
 
 func isPodReady(pod *v1.Pod) bool {

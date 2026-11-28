@@ -202,6 +202,7 @@ func startGSchedReplica(replica string) error {
 		"GSCHED_REBALANCE_INTERVAL=2s",
 		"GSCHED_MIN_POD_AGE=0s",
 		"GSCHED_COOLDOWN=0s",
+		"GSCHED_PENDING_GRACE_PERIOD=3s",
 	)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("starting %s: %w", replica, err)

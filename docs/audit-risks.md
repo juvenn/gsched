@@ -12,7 +12,7 @@ This document tracks the top risks identified during the code & E2E audit of Pha
 | 2 | High | Single-replica services suffer full downtime on eviction | [x] Done |
 | 3 | High | Planner ignores Taints, NodeAffinity, and CPU/Memory/Pod limits (ping-pong risk) | [x] Done |
 | 4 | Medium-High | Permanently stuck `Pending` or crash-looping Pod freezes rebalancing silently | [x] Done |
-| 5 | Medium | Cooldown is in-memory and keyed by `ReplicaSet` (lost on restart / bypassed on rollout) | [ ] Open |
+| 5 | Medium | Cooldown is in-memory and keyed by `ReplicaSet` (lost on restart / bypassed on rollout) | [x] Done |
 
 ---
 
@@ -79,16 +79,18 @@ This document tracks the top risks identified during the code & E2E audit of Pha
   - Map entries are never pruned (unbounded growth over time).
 - **Why E2E missed it:** E2E sets `GSCHED_COOLDOWN=0s`, `GSCHED_MIN_POD_AGE=0s`, and never restarts `gsched`.
 - **Remediation Plan:**
-  1. Key cooldown by the owning **`Deployment`** (from `ReplicaSet.OwnerReferences`, falling back to `ReplicaSet`).
-  2. Persist `gsched.io/last-rebalanced: <RFC3339>` as an annotation on the owning Deployment via `Patch`, and read it from the Informer cache in `Plan()`.
-  3. Keep a pruned in-memory fallback map (evicting entries older than `cfg.Cooldown` each cycle) only to bridge the brief Informer sync window after patching.
-- **Verification:** Unit test simulating a `Runner` restart reading persisted annotations + live E2E test for `PodDisruptionBudget` (`429`) against KWOK's apiserver.
+  - Aligned with the project's core principle (**steady progress and zero end-user impact over fast convergence**), replace the per-ReplicaSet in-memory map with a single **cluster-wide `lastRebalanced` timestamp** persisted in etcd via a dedicated `ConfigMap` (`<GSCHED_LEASE_NAMESPACE>/<GSCHED_LEASE_NAME>-state`, default `kube-system/gsched-rebalancer-state`):
+    1. Remove `lastEvicted` from `Plan()` and key per-cycle wave deduplication by owning `Deployment` (from `ReplicaSet.OwnerReferences`, falling back to `ReplicaSet`).
+    2. Before planning (when `Cooldown > 0`), `GET` the state `ConfigMap` and **fail closed** on any error other than `NotFound` (never evict when apiserver/etcd or RBAC is unhealthy).
+    3. After a successful live eviction wave (excluding dry-run and PDB `429`), update `lastRebalanced` in memory and `Patch`/`Create` the state `ConfigMap`.
+    4. Grant least-privilege `configmaps` (`create`, `get`/`patch` on `gsched-rebalancer-state`) in the `kube-system` `Role` ([manifests/rbac/gsched-rbac.yaml](../manifests/rbac/gsched-rbac.yaml)) — zero write permissions in user namespaces and zero new Informers.
+- **Verification:** Unit tests for restart/failover persistence across `Runner` instances, fail-closed `GET` error handling, dry-run/PDB `429` non-update, and per-cycle Deployment dedup + live E2E assertions for `kube-system/gsched-rebalancer-state` and `PodDisruptionBudget` (`429`) against KWOK's apiserver.
 
 ---
 
 ## Additional E2E Hygiene Backlog
 
 - [x] **Independent E2E scenarios:** Split monolithic `test/e2e/gsched_test.go` into independent functional suites (`scheduling_test.go`, `rebalancing_test.go`, `ha_test.go`) with per-feature `Teardown` cleanup.
-- [ ] **Live PDB E2E test:** Verify a `PodDisruptionBudget` (`minAvailable: 100%`) actually blocks eviction with `429` against KWOK's apiserver.
+- [x] **Live PDB E2E test:** Verify a `PodDisruptionBudget` (`minAvailable: 100%`) actually blocks eviction with `429` against KWOK's apiserver.
 - [ ] **Stronger Scenario 5 assertion:** Taint GPU nodes in a dedicated test or assert non-GPU placement behavior explicitly.
 - [ ] **Startup RBAC / Lease acquisition warning:** Log a clear warning (or `SelfSubjectAccessReview` check) if a replica cannot acquire/observe the `gsched-rebalancer` Lease due to missing RBAC.

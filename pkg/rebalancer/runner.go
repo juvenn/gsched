@@ -2,6 +2,7 @@ package rebalancer
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"os"
@@ -14,6 +15,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
@@ -25,6 +27,11 @@ import (
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/klog/v2"
+)
+
+const (
+	stateConfigMapSuffix   = "-state"
+	stateKeyLastRebalanced = "lastRebalanced"
 )
 
 // startOnce guards against spawning duplicate rebalancer goroutines in a single process
@@ -48,8 +55,8 @@ type Runner struct {
 	synced      []cache.InformerSynced
 	now         func() time.Time
 
-	mu          sync.Mutex
-	lastEvicted map[string]time.Time
+	mu             sync.Mutex
+	lastRebalanced time.Time
 }
 
 // StartFromEnv loads GSCHED_* configuration and, if enabled, starts the background rebalancer
@@ -136,8 +143,7 @@ func startRunner(
 			rsInformer.Informer().HasSynced,
 			nsInformer.Informer().HasSynced,
 		},
-		now:         time.Now,
-		lastEvicted: make(map[string]time.Time),
+		now: time.Now,
 	}
 
 	klog.InfoS("Starting embedded GPU rebalancer",
@@ -295,6 +301,27 @@ func (r *Runner) runLoop(ctx context.Context) {
 
 // RunOnce runs a single level-triggered rebalance evaluation and executes planned evictions.
 func (r *Runner) RunOnce(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return nil
+	}
+
+	now := r.now()
+	if r.cfg.Cooldown > 0 {
+		last, err := r.loadLastRebalanced(ctx)
+		if err != nil {
+			// Fail closed: if we cannot read state from apiserver/etcd, skip rebalancing.
+			return err
+		}
+		if !last.IsZero() && now.Sub(last) < r.cfg.Cooldown {
+			klog.InfoS("Skipping GPU rebalance cycle: cluster cooldown active",
+				"lastRebalanced", last.UTC().Format(time.RFC3339),
+				"cooldown", r.cfg.Cooldown,
+				"remaining", (r.cfg.Cooldown - now.Sub(last)).Round(time.Second),
+			)
+			return nil
+		}
+	}
+
 	nodes, err := r.nodeLister.List(labels.Everything())
 	if err != nil {
 		return fmt.Errorf("listing nodes: %w", err)
@@ -315,23 +342,23 @@ func (r *Runner) RunOnce(ctx context.Context) error {
 		}
 	}
 
-	now := r.now()
 	plan := Plan(now, r.cfg, ClusterSnapshot{
 		Nodes:       nodes,
 		Pods:        pods,
 		ReplicaSets: replicaSets,
 		Namespaces:  namespaces,
-	}, r.snapshotLastEvicted())
+	})
 
 	if len(plan) == 0 {
 		klog.V(3).InfoS("GPU rebalance cycle completed with no evictions")
 		return nil
 	}
 
+	evictedCount := 0
 	for _, cand := range plan {
 		if err := ctx.Err(); err != nil {
 			klog.InfoS("Stopping GPU rebalance eviction loop due to context cancellation", "reason", err)
-			return nil
+			break
 		}
 
 		msg := fmt.Sprintf("rebalancing pod %s/%s from %s to %s (%s, est. saves $%.2f/hr)",
@@ -371,7 +398,7 @@ func (r *Runner) RunOnce(ctx context.Context) error {
 			continue
 		}
 
-		r.recordEviction(cand.ReplicaSetKey, now)
+		evictedCount++
 		klog.InfoS("Evicted pod for GPU rebalancing",
 			"pod", klog.KObj(cand.Pod),
 			"fromNode", cand.FromNode,
@@ -380,6 +407,18 @@ func (r *Runner) RunOnce(ctx context.Context) error {
 			"hourlySavingsUSD", fmt.Sprintf("%.2f", cand.HourlySavingsUSD),
 		)
 		r.emitEvent(cand.Pod, "RebalanceEvicted", msg)
+	}
+
+	if evictedCount > 0 {
+		saveCtx := ctx
+		if ctx.Err() != nil {
+			var cancel context.CancelFunc
+			saveCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer cancel()
+		}
+		if err := r.saveLastRebalanced(saveCtx, now); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -392,20 +431,100 @@ func (r *Runner) emitEvent(pod *v1.Pod, reason, message string) {
 	r.recorder.Eventf(pod, nil, v1.EventTypeNormal, reason, "Rebalance", message)
 }
 
-func (r *Runner) snapshotLastEvicted() map[string]time.Time {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	copied := make(map[string]time.Time, len(r.lastEvicted))
-	for k, v := range r.lastEvicted {
-		copied[k] = v
+func (r *Runner) stateConfigMapRef() (namespace, name string) {
+	namespace = strings.TrimSpace(r.cfg.LeaseNamespace)
+	if namespace == "" {
+		namespace = "kube-system"
 	}
-	return copied
+	leaseName := strings.TrimSpace(r.cfg.LeaseName)
+	if leaseName == "" {
+		leaseName = "gsched-rebalancer"
+	}
+	return namespace, leaseName + stateConfigMapSuffix
 }
 
-func (r *Runner) recordEviction(rsKey string, at time.Time) {
+func (r *Runner) getLastRebalanced() time.Time {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.lastEvicted[rsKey] = at
+	return r.lastRebalanced
+}
+
+func (r *Runner) setLastRebalanced(at time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if at.After(r.lastRebalanced) {
+		r.lastRebalanced = at
+	}
+}
+
+func (r *Runner) loadLastRebalanced(ctx context.Context) (time.Time, error) {
+	effective := r.getLastRebalanced()
+	ns, name := r.stateConfigMapRef()
+
+	cm, err := r.client.CoreV1().ConfigMaps(ns).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return effective, nil
+		}
+		return time.Time{}, fmt.Errorf("reading rebalancer state configmap %s/%s: %w", ns, name, err)
+	}
+
+	if raw := strings.TrimSpace(cm.Data[stateKeyLastRebalanced]); raw != "" {
+		parsed, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			klog.ErrorS(err, "Ignoring malformed lastRebalanced timestamp in state ConfigMap",
+				"configmap", ns+"/"+name,
+				"value", raw,
+			)
+		} else if parsed.After(effective) {
+			effective = parsed
+		}
+	}
+	return effective, nil
+}
+
+func (r *Runner) saveLastRebalanced(ctx context.Context, at time.Time) error {
+	r.setLastRebalanced(at)
+
+	ns, name := r.stateConfigMapRef()
+	ts := at.UTC().Format(time.RFC3339)
+
+	patchBytes, err := json.Marshal(map[string]any{
+		"data": map[string]string{
+			stateKeyLastRebalanced: ts,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("marshaling rebalancer state patch: %w", err)
+	}
+
+	_, err = r.client.CoreV1().ConfigMaps(ns).Patch(ctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
+	if err == nil {
+		return nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("patching rebalancer state configmap %s/%s: %w", ns, name, err)
+	}
+
+	cm := &v1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: ns,
+		},
+		Data: map[string]string{
+			stateKeyLastRebalanced: ts,
+		},
+	}
+	if _, createErr := r.client.CoreV1().ConfigMaps(ns).Create(ctx, cm, metav1.CreateOptions{}); createErr != nil {
+		if apierrors.IsAlreadyExists(createErr) {
+			if _, retryErr := r.client.CoreV1().ConfigMaps(ns).Patch(ctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{}); retryErr != nil {
+				return fmt.Errorf("patching rebalancer state configmap %s/%s after create race: %w", ns, name, retryErr)
+			}
+			return nil
+		}
+		return fmt.Errorf("creating rebalancer state configmap %s/%s: %w", ns, name, createErr)
+	}
+	return nil
 }
 
 // jitteredInterval adds ±10% random jitter around base to avoid synchronized spikes.

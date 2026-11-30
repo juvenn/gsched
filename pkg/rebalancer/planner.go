@@ -33,7 +33,7 @@ type ClusterSnapshot struct {
 // EvictionCandidate describes a single Pod selected for safe rebalancing eviction.
 type EvictionCandidate struct {
 	Pod              *v1.Pod
-	ReplicaSetKey    string
+	WorkloadKey      string
 	FromNode         string
 	ToNode           string
 	Reason           string
@@ -50,8 +50,8 @@ type gpuNodeState struct {
 }
 
 // Plan evaluates the cluster snapshot and returns an ordered list of safe eviction candidates
-// honoring rollout gates, cluster-scaled disruption budgets, per-ReplicaSet cooldowns, and virtual slot reservation.
-func Plan(now time.Time, cfg Config, snap ClusterSnapshot, lastEvicted map[string]time.Time) []EvictionCandidate {
+// honoring rollout gates, cluster-scaled disruption budgets, per-workload wave dedup, and virtual slot reservation.
+func Plan(now time.Time, cfg Config, snap ClusterSnapshot) []EvictionCandidate {
 	if cfg.MaxEvictionsPercent <= 0 {
 		return nil
 	}
@@ -173,12 +173,7 @@ func Plan(now time.Time, cfg Config, snap ClusterSnapshot, lastEvicted map[strin
 		if !ok || !isReplicaSetFullyReady(rs) {
 			continue
 		}
-
-		if cfg.Cooldown > 0 && lastEvicted != nil {
-			if prev, exists := lastEvicted[rsKey]; exists && now.Sub(prev) < cfg.Cooldown {
-				continue
-			}
-		}
+		wlKey := workloadKey(rs)
 
 		if cfg.MinPodAge > 0 && now.Sub(podStartTime(pod)) < cfg.MinPodAge {
 			continue
@@ -203,7 +198,7 @@ func Plan(now time.Time, cfg Config, snap ClusterSnapshot, lastEvicted map[strin
 			}
 		}
 
-		cand, found := bestTargetForPod(pod, rsKey, req, currentNode, gpuNodes, sim, cfg)
+		cand, found := bestTargetForPod(pod, wlKey, req, currentNode, gpuNodes, sim, cfg)
 		if found {
 			candidates = append(candidates, cand)
 		}
@@ -224,21 +219,22 @@ func Plan(now time.Time, cfg Config, snap ClusterSnapshot, lastEvicted map[strin
 		return podKey(candidates[i].Pod) < podKey(candidates[j].Pod)
 	})
 
-	// 7. Greedily pick up to remainingBudget, at most 1 per ReplicaSet, reserving target capacity in the simulator.
-	evictedRS := make(map[string]bool)
+	// 7. Greedily pick up to remainingBudget, at most 1 per workload (Deployment or standalone ReplicaSet),
+	// reserving target capacity in the simulator.
+	evictedWorkload := make(map[string]bool)
 	var selected []EvictionCandidate
 	for _, cand := range candidates {
 		if len(selected) >= remainingBudget {
 			break
 		}
-		if evictedRS[cand.ReplicaSetKey] {
+		if evictedWorkload[cand.WorkloadKey] {
 			continue
 		}
 		if !sim.canFitOnNode(cand.Pod, cand.FromNode, cand.ToNode) {
 			continue
 		}
 		sim.reservePod(cand.Pod, cand.FromNode, cand.ToNode)
-		evictedRS[cand.ReplicaSetKey] = true
+		evictedWorkload[cand.WorkloadKey] = true
 		selected = append(selected, cand)
 	}
 
@@ -247,7 +243,7 @@ func Plan(now time.Time, cfg Config, snap ClusterSnapshot, lastEvicted map[strin
 
 func bestTargetForPod(
 	pod *v1.Pod,
-	rsKey string,
+	workloadKey string,
 	req *api.PodGPURequirements,
 	currentNode *gpuNodeState,
 	gpuNodes map[string]*gpuNodeState,
@@ -327,7 +323,7 @@ func bestTargetForPod(
 	if savingsPct >= cfg.MinSavingsPercent && hourlySavings > 0 {
 		return EvictionCandidate{
 			Pod:              pod,
-			ReplicaSetKey:    rsKey,
+			WorkloadKey:      workloadKey,
 			FromNode:         currentNode.node.Name,
 			ToNode:           winner.node.Name,
 			Reason:           ReasonCostSavings,
@@ -342,7 +338,7 @@ func bestTargetForPod(
 		winner.gpu.Interconnect == api.TopologyPCIe && winCost <= curCost {
 		return EvictionCandidate{
 			Pod:              pod,
-			ReplicaSetKey:    rsKey,
+			WorkloadKey:      workloadKey,
 			FromNode:         currentNode.node.Name,
 			ToNode:           winner.node.Name,
 			Reason:           ReasonDefragmentation,
@@ -430,6 +426,17 @@ func owningReplicaSetKey(pod *v1.Pod) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// workloadKey identifies the logical workload owning a ReplicaSet: its owning Deployment if present,
+// falling back to the standalone ReplicaSet itself.
+func workloadKey(rs *appsv1.ReplicaSet) string {
+	for _, ref := range rs.OwnerReferences {
+		if ref.Kind == "Deployment" && ref.Name != "" {
+			return "deploy/" + rs.Namespace + "/" + ref.Name
+		}
+	}
+	return "rs/" + rs.Namespace + "/" + rs.Name
 }
 
 func isReplicaSetFullyReady(rs *appsv1.ReplicaSet) bool {

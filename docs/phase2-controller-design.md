@@ -14,6 +14,8 @@ Phase 1 (`gsched` Scheduler Plugin) only runs when `pod.spec.nodeName == ""`. On
 
 **Phase 2 goal:** Safely detect suboptimal placements and trigger controlled rescheduling—without disrupting live inference availability or causing eviction ping-pong.
 
+> **Core Project Principle:** **Steady progress and zero impact on live end-user traffic take strict priority over fast or absolute balance.** Slow convergence is an intentional design choice: the rebalancer favors calm, cluster-wide paced waves (and fails closed if control-plane state cannot be verified) rather than aggressively chasing immediate perfection.
+
 ---
 
 ## 2. How Phase 2 Fits Into the Kubernetes Lifecycle

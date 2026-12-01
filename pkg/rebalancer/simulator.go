@@ -6,7 +6,9 @@ import (
 	"sync"
 
 	v1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
@@ -20,10 +22,14 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodeports"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/noderesources"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodeunschedulable"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodevolumelimits"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/podtopologyspread"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/queuesort"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/tainttoleration"
-	"k8s.io/kubernetes/pkg/scheduler/framework/runtime"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumebinding"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumerestrictions"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumezone"
+	schedruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	"k8s.io/kubernetes/pkg/scheduler/metrics"
 	"k8s.io/klog/v2"
 
@@ -33,17 +39,24 @@ import (
 var registerMetricsOnce sync.Once
 
 // filterSimulator runs the real kube-scheduler Filter plugins (taints, nodeAffinity,
-// resources, hostPorts, inter-pod affinity, podTopologySpread, and GPUScheduler)
-// against a private point-in-time cluster snapshot so the rebalancer never drifts
-// from the scheduler's feasibility decisions.
+// resources, hostPorts, inter-pod affinity, podTopologySpread, volume binding/restrictions/
+// zones/CSI attachment limits, and GPUScheduler) against a private point-in-time cluster
+// snapshot so the rebalancer never drifts from the scheduler's feasibility decisions.
 type filterSimulator struct {
-	ctx           context.Context
-	cancel        context.CancelFunc
-	nodes         []*v1.Node
-	scheduledPods []*v1.Pod
-	namespaces    []*v1.Namespace
-	snap          *schedcache.Snapshot
-	fwk           framework.Framework
+	ctx               context.Context
+	cancel            context.CancelFunc
+	nodes             []*v1.Node
+	scheduledPods     []*v1.Pod
+	namespaces        []*v1.Namespace
+	pvcs              []*v1.PersistentVolumeClaim
+	pvs               []*v1.PersistentVolume
+	storageClass      []*storagev1.StorageClass
+	csiNodes          []*storagev1.CSINode
+	csiDrivers        []*storagev1.CSIDriver
+	csiCapacities     []*storagev1.CSIStorageCapacity
+	volumeAttachments []*storagev1.VolumeAttachment
+	snap              *schedcache.Snapshot
+	fwk               framework.Framework
 }
 
 func newFilterSimulator(cluster ClusterSnapshot) (*filterSimulator, error) {
@@ -73,9 +86,16 @@ func newFilterSimulator(cluster ClusterSnapshot) (*filterSimulator, error) {
 	}
 
 	sim := &filterSimulator{
-		nodes:         cluster.Nodes,
-		scheduledPods: scheduledPods,
-		namespaces:    namespaces,
+		nodes:             cluster.Nodes,
+		scheduledPods:     scheduledPods,
+		namespaces:        namespaces,
+		pvcs:              cluster.PVCs,
+		pvs:               cluster.PVs,
+		storageClass:      cluster.StorageClasses,
+		csiNodes:          cluster.CSINodes,
+		csiDrivers:        cluster.CSIDrivers,
+		csiCapacities:     cluster.CSIStorageCapacities,
+		volumeAttachments: cluster.VolumeAttachments,
 	}
 	if err := sim.rebuild(); err != nil {
 		return nil, err
@@ -90,31 +110,73 @@ func (s *filterSimulator) rebuild() error {
 
 	snap := schedcache.NewSnapshot(s.scheduledPods, s.nodes)
 
-	// Unstarted fake InformerFactory supplies a populated Namespace lister for InterPodAffinity
-	// namespaceSelector evaluation without spawning background goroutines.
-	informerFactory := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0)
-	nsIndexer := informerFactory.Core().V1().Namespaces().Informer().GetIndexer()
+	// Seed an in-memory fake Clientset + SharedInformerFactory with the point-in-time snapshot
+	// objects so informer-backed plugins (InterPodAffinity, VolumeBinding, VolumeRestrictions,
+	// VolumeZone, NodeVolumeLimits) populate their listers and AssumeCaches cleanly.
+	var objects []runtime.Object
 	for _, ns := range s.namespaces {
 		if ns != nil {
-			_ = nsIndexer.Add(ns)
+			objects = append(objects, ns)
 		}
 	}
+	for _, pvc := range s.pvcs {
+		if pvc != nil {
+			objects = append(objects, pvc)
+		}
+	}
+	for _, pv := range s.pvs {
+		if pv != nil {
+			objects = append(objects, pv)
+		}
+	}
+	for _, sc := range s.storageClass {
+		if sc != nil {
+			objects = append(objects, sc)
+		}
+	}
+	for _, cn := range s.csiNodes {
+		if cn != nil {
+			objects = append(objects, cn)
+		}
+	}
+	for _, cd := range s.csiDrivers {
+		if cd != nil {
+			objects = append(objects, cd)
+		}
+	}
+	for _, cap := range s.csiCapacities {
+		if cap != nil {
+			objects = append(objects, cap)
+		}
+	}
+	for _, va := range s.volumeAttachments {
+		if va != nil {
+			objects = append(objects, va)
+		}
+	}
+
+	fakeClient := fake.NewSimpleClientset(objects...)
+	informerFactory := informers.NewSharedInformerFactory(fakeClient, 0)
 
 	reg := plugins.NewInTreeRegistry()
 	reg[plugin.Name] = plugin.New
 
 	ctx, cancel := context.WithCancel(context.Background())
-	fwk, err := runtime.NewFramework(
+	fwk, err := schedruntime.NewFramework(
 		ctx,
 		reg,
 		newFilterSimulationProfile(),
-		runtime.WithSnapshotSharedLister(snap),
-		runtime.WithInformerFactory(informerFactory),
+		schedruntime.WithClientSet(fakeClient),
+		schedruntime.WithSnapshotSharedLister(snap),
+		schedruntime.WithInformerFactory(informerFactory),
 	)
 	if err != nil {
 		cancel()
 		return fmt.Errorf("creating filter simulation framework: %w", err)
 	}
+
+	informerFactory.Start(ctx.Done())
+	informerFactory.WaitForCacheSync(ctx.Done())
 
 	s.ctx = ctx
 	s.cancel = cancel
@@ -123,8 +185,8 @@ func (s *filterSimulator) rebuild() error {
 	return nil
 }
 
-// newFilterSimulationProfile builds an allow-listed KubeSchedulerProfile containing only
-// snapshot-compatible PreFilter/Filter plugins (excluding informer-backed volume/DRA plugins).
+// newFilterSimulationProfile builds an allow-listed KubeSchedulerProfile containing the
+// core scheduling and storage PreFilter/Filter plugins used to verify node feasibility.
 func newFilterSimulationProfile() *config.KubeSchedulerProfile {
 	preFilterPlugins := []config.Plugin{
 		{Name: nodeaffinity.Name},
@@ -132,6 +194,10 @@ func newFilterSimulationProfile() *config.KubeSchedulerProfile {
 		{Name: nodeports.Name},
 		{Name: interpodaffinity.Name},
 		{Name: podtopologyspread.Name},
+		{Name: volumerestrictions.Name},
+		{Name: volumezone.Name},
+		{Name: nodevolumelimits.CSIName},
+		{Name: volumebinding.Name},
 		{Name: plugin.Name},
 	}
 	filterPlugins := []config.Plugin{
@@ -143,6 +209,10 @@ func newFilterSimulationProfile() *config.KubeSchedulerProfile {
 		{Name: nodeports.Name},
 		{Name: interpodaffinity.Name},
 		{Name: podtopologyspread.Name},
+		{Name: volumerestrictions.Name},
+		{Name: volumezone.Name},
+		{Name: nodevolumelimits.CSIName},
+		{Name: volumebinding.Name},
 		{Name: plugin.Name},
 	}
 
@@ -187,6 +257,12 @@ func newFilterSimulationProfile() *config.KubeSchedulerProfile {
 				Name: podtopologyspread.Name,
 				Args: &config.PodTopologySpreadArgs{
 					DefaultingType: config.ListDefaulting,
+				},
+			},
+			{
+				Name: volumebinding.Name,
+				Args: &config.VolumeBindingArgs{
+					BindTimeoutSeconds: 600,
 				},
 			},
 		},

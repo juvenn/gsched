@@ -7,6 +7,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/klog/v2"
 
 	"gsched/pkg/api"
@@ -24,10 +25,17 @@ const (
 
 // ClusterSnapshot is an immutable point-in-time view of cluster objects used by the planner.
 type ClusterSnapshot struct {
-	Nodes       []*v1.Node
-	Pods        []*v1.Pod
-	ReplicaSets []*appsv1.ReplicaSet
-	Namespaces  []*v1.Namespace
+	Nodes                []*v1.Node
+	Pods                 []*v1.Pod
+	ReplicaSets          []*appsv1.ReplicaSet
+	Namespaces           []*v1.Namespace
+	PVCs                 []*v1.PersistentVolumeClaim
+	PVs                  []*v1.PersistentVolume
+	StorageClasses       []*storagev1.StorageClass
+	CSINodes             []*storagev1.CSINode
+	CSIDrivers           []*storagev1.CSIDriver
+	CSIStorageCapacities []*storagev1.CSIStorageCapacity
+	VolumeAttachments    []*storagev1.VolumeAttachment
 }
 
 // EvictionCandidate describes a single Pod selected for safe rebalancing eviction.
@@ -138,11 +146,24 @@ func Plan(now time.Time, cfg Config, snap ClusterSnapshot) []EvictionCandidate {
 		}
 	}
 
-	// 3. Index ReplicaSets for ownership & readiness checks.
+	// 3. Index ReplicaSets for ownership & readiness checks, plus PVC/PV usage for shared-RWO safety.
 	rsMap := make(map[string]*appsv1.ReplicaSet, len(snap.ReplicaSets))
 	for _, rs := range snap.ReplicaSets {
 		rsMap[rs.Namespace+"/"+rs.Name] = rs
 	}
+	pvcMap := make(map[string]*v1.PersistentVolumeClaim, len(snap.PVCs))
+	for _, pvc := range snap.PVCs {
+		if pvc != nil {
+			pvcMap[pvc.Namespace+"/"+pvc.Name] = pvc
+		}
+	}
+	pvMap := make(map[string]*v1.PersistentVolume, len(snap.PVs))
+	for _, pv := range snap.PVs {
+		if pv != nil {
+			pvMap[pv.Name] = pv
+		}
+	}
+	pvcPodCount := countActivePodsByPVC(snap.Pods)
 
 	// 4. Evaluate each eligible Running gsched GPU pod, lazily building the Filter simulator
 	// only if at least one pod passes the cheap eligibility gates.
@@ -162,6 +183,9 @@ func Plan(now time.Time, cfg Config, snap ClusterSnapshot) []EvictionCandidate {
 			continue
 		}
 		if !api.RebalanceAllowed(pod) {
+			continue
+		}
+		if hasUnsupportedRebalanceVolume(pod) || hasSharedRWOClaim(pod, pvcPodCount, pvcMap, pvMap) {
 			continue
 		}
 
@@ -353,6 +377,92 @@ func bestTargetForPod(
 
 func isTerminalPod(pod *v1.Pod) bool {
 	return pod.Status.Phase == v1.PodSucceeded || pod.Status.Phase == v1.PodFailed
+}
+
+// hasUnsupportedRebalanceVolume reports whether pod mounts a volume whose replacement
+// feasibility cannot be safely verified by simulating the existing pod:
+//   - HostPath: node-local path existence/contents are not tracked by scheduler filters.
+//   - Ephemeral (generic ephemeral PVC): replacement pod gets a new name/UID and requires
+//     fresh dynamic PVC provisioning rather than reusing the old pod's bound claim.
+func hasUnsupportedRebalanceVolume(pod *v1.Pod) bool {
+	for _, vol := range pod.Spec.Volumes {
+		if vol.VolumeSource.HostPath != nil || vol.VolumeSource.Ephemeral != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// countActivePodsByPVC counts distinct non-terminal Pods referencing each namespace/claimName.
+func countActivePodsByPVC(pods []*v1.Pod) map[string]int {
+	counts := make(map[string]int)
+	for _, pod := range pods {
+		if pod == nil || isTerminalPod(pod) {
+			continue
+		}
+		seen := make(map[string]bool)
+		for _, vol := range pod.Spec.Volumes {
+			if vol.VolumeSource.PersistentVolumeClaim == nil {
+				continue
+			}
+			claimName := vol.VolumeSource.PersistentVolumeClaim.ClaimName
+			if claimName == "" || seen[claimName] {
+				continue
+			}
+			seen[claimName] = true
+			counts[pod.Namespace+"/"+claimName]++
+		}
+	}
+	return counts
+}
+
+// hasSharedRWOClaim reports whether pod mounts a non-multi-node PVC (e.g. ReadWriteOnce)
+// that is also referenced by at least one other active Pod in the same namespace.
+// Evicting one Pod to another node while another Pod holds the RWO volume attached on the
+// source node causes a Multi-Attach mount failure.
+func hasSharedRWOClaim(
+	pod *v1.Pod,
+	pvcPodCount map[string]int,
+	pvcMap map[string]*v1.PersistentVolumeClaim,
+	pvMap map[string]*v1.PersistentVolume,
+) bool {
+	for _, vol := range pod.Spec.Volumes {
+		if vol.VolumeSource.PersistentVolumeClaim == nil {
+			continue
+		}
+		claimName := vol.VolumeSource.PersistentVolumeClaim.ClaimName
+		if claimName == "" {
+			continue
+		}
+		key := pod.Namespace + "/" + claimName
+		if pvcPodCount[key] <= 1 {
+			continue
+		}
+		pvc := pvcMap[key]
+		var pv *v1.PersistentVolume
+		if pvc != nil && pvc.Spec.VolumeName != "" {
+			pv = pvMap[pvc.Spec.VolumeName]
+		}
+		if !isMultiNodePVC(pvc, pv) {
+			return true
+		}
+	}
+	return false
+}
+
+func isMultiNodePVC(pvc *v1.PersistentVolumeClaim, pv *v1.PersistentVolume) bool {
+	var modes []v1.PersistentVolumeAccessMode
+	if pv != nil && len(pv.Spec.AccessModes) > 0 {
+		modes = pv.Spec.AccessModes
+	} else if pvc != nil {
+		modes = pvc.Spec.AccessModes
+	}
+	for _, m := range modes {
+		if m == v1.ReadOnlyMany || m == v1.ReadWriteMany {
+			return true
+		}
+	}
+	return false
 }
 
 func isFreshPendingPod(pod *v1.Pod, now time.Time, grace time.Duration) bool {

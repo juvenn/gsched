@@ -12,6 +12,7 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -21,6 +22,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	appslisters "k8s.io/client-go/listers/apps/v1"
 	corelisters "k8s.io/client-go/listers/core/v1"
+	storagelisters "k8s.io/client-go/listers/storage/v1"
 	restclient "k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/events"
@@ -44,16 +46,23 @@ var (
 // Runner executes periodic GPU rebalancing cycles using shared client-go Informer caches
 // and the policy/v1 Eviction API.
 type Runner struct {
-	cfg         Config
-	client      kubernetes.Interface
-	leaseClient kubernetes.Interface
-	podLister   corelisters.PodLister
-	nodeLister  corelisters.NodeLister
-	rsLister    appslisters.ReplicaSetLister
-	nsLister    corelisters.NamespaceLister
-	recorder    events.EventRecorder
-	synced      []cache.InformerSynced
-	now         func() time.Time
+	cfg               Config
+	client            kubernetes.Interface
+	leaseClient       kubernetes.Interface
+	podLister         corelisters.PodLister
+	nodeLister        corelisters.NodeLister
+	rsLister          appslisters.ReplicaSetLister
+	nsLister          corelisters.NamespaceLister
+	pvcLister         corelisters.PersistentVolumeClaimLister
+	pvLister          corelisters.PersistentVolumeLister
+	scLister          storagelisters.StorageClassLister
+	csiNodeLister     storagelisters.CSINodeLister
+	csiDriverLister   storagelisters.CSIDriverLister
+	csiCapacityLister storagelisters.CSIStorageCapacityLister
+	vaLister          storagelisters.VolumeAttachmentLister
+	recorder          events.EventRecorder
+	synced            []cache.InformerSynced
+	now               func() time.Time
 
 	mu             sync.Mutex
 	lastRebalanced time.Time
@@ -123,25 +132,46 @@ func startRunner(
 	nodeInformer := informerFactory.Core().V1().Nodes()
 	rsInformer := informerFactory.Apps().V1().ReplicaSets()
 	nsInformer := informerFactory.Core().V1().Namespaces()
+	pvcInformer := informerFactory.Core().V1().PersistentVolumeClaims()
+	pvInformer := informerFactory.Core().V1().PersistentVolumes()
+	scInformer := informerFactory.Storage().V1().StorageClasses()
+	csiNodeInformer := informerFactory.Storage().V1().CSINodes()
+	csiDriverInformer := informerFactory.Storage().V1().CSIDrivers()
+	csiCapacityInformer := informerFactory.Storage().V1().CSIStorageCapacities()
+	vaInformer := informerFactory.Storage().V1().VolumeAttachments()
 
 	if cfg.LeaderElect {
 		cfg.LeaderIdentity = uniqueLeaderIdentity(cfg.LeaderIdentity)
 	}
 
 	runner := &Runner{
-		cfg:         cfg,
-		client:      client,
-		leaseClient: leaseClient,
-		podLister:   podInformer.Lister(),
-		nodeLister:  nodeInformer.Lister(),
-		rsLister:    rsInformer.Lister(),
-		nsLister:    nsInformer.Lister(),
-		recorder:    recorder,
+		cfg:               cfg,
+		client:            client,
+		leaseClient:       leaseClient,
+		podLister:         podInformer.Lister(),
+		nodeLister:        nodeInformer.Lister(),
+		rsLister:          rsInformer.Lister(),
+		nsLister:          nsInformer.Lister(),
+		pvcLister:         pvcInformer.Lister(),
+		pvLister:          pvInformer.Lister(),
+		scLister:          scInformer.Lister(),
+		csiNodeLister:     csiNodeInformer.Lister(),
+		csiDriverLister:   csiDriverInformer.Lister(),
+		csiCapacityLister: csiCapacityInformer.Lister(),
+		vaLister:          vaInformer.Lister(),
+		recorder:          recorder,
 		synced: []cache.InformerSynced{
 			podInformer.Informer().HasSynced,
 			nodeInformer.Informer().HasSynced,
 			rsInformer.Informer().HasSynced,
 			nsInformer.Informer().HasSynced,
+			pvcInformer.Informer().HasSynced,
+			pvInformer.Informer().HasSynced,
+			scInformer.Informer().HasSynced,
+			csiNodeInformer.Informer().HasSynced,
+			csiDriverInformer.Informer().HasSynced,
+			csiCapacityInformer.Informer().HasSynced,
+			vaInformer.Informer().HasSynced,
 		},
 		now: time.Now,
 	}
@@ -341,12 +371,68 @@ func (r *Runner) RunOnce(ctx context.Context) error {
 			return fmt.Errorf("listing namespaces: %w", err)
 		}
 	}
+	var pvcs []*v1.PersistentVolumeClaim
+	if r.pvcLister != nil {
+		pvcs, err = r.pvcLister.List(labels.Everything())
+		if err != nil {
+			return fmt.Errorf("listing persistentvolumeclaims: %w", err)
+		}
+	}
+	var pvs []*v1.PersistentVolume
+	if r.pvLister != nil {
+		pvs, err = r.pvLister.List(labels.Everything())
+		if err != nil {
+			return fmt.Errorf("listing persistentvolumes: %w", err)
+		}
+	}
+	var storageClasses []*storagev1.StorageClass
+	if r.scLister != nil {
+		storageClasses, err = r.scLister.List(labels.Everything())
+		if err != nil {
+			return fmt.Errorf("listing storageclasses: %w", err)
+		}
+	}
+	var csiNodes []*storagev1.CSINode
+	if r.csiNodeLister != nil {
+		csiNodes, err = r.csiNodeLister.List(labels.Everything())
+		if err != nil {
+			return fmt.Errorf("listing csinodes: %w", err)
+		}
+	}
+	var csiDrivers []*storagev1.CSIDriver
+	if r.csiDriverLister != nil {
+		csiDrivers, err = r.csiDriverLister.List(labels.Everything())
+		if err != nil {
+			return fmt.Errorf("listing csidrivers: %w", err)
+		}
+	}
+	var csiCapacities []*storagev1.CSIStorageCapacity
+	if r.csiCapacityLister != nil {
+		csiCapacities, err = r.csiCapacityLister.List(labels.Everything())
+		if err != nil {
+			return fmt.Errorf("listing csistoragecapacities: %w", err)
+		}
+	}
+	var volumeAttachments []*storagev1.VolumeAttachment
+	if r.vaLister != nil {
+		volumeAttachments, err = r.vaLister.List(labels.Everything())
+		if err != nil {
+			return fmt.Errorf("listing volumeattachments: %w", err)
+		}
+	}
 
 	plan := Plan(now, r.cfg, ClusterSnapshot{
-		Nodes:       nodes,
-		Pods:        pods,
-		ReplicaSets: replicaSets,
-		Namespaces:  namespaces,
+		Nodes:                nodes,
+		Pods:                 pods,
+		ReplicaSets:          replicaSets,
+		Namespaces:           namespaces,
+		PVCs:                 pvcs,
+		PVs:                  pvs,
+		StorageClasses:       storageClasses,
+		CSINodes:             csiNodes,
+		CSIDrivers:           csiDrivers,
+		CSIStorageCapacities: csiCapacities,
+		VolumeAttachments:    volumeAttachments,
 	})
 
 	if len(plan) == 0 {

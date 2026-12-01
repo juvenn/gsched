@@ -83,7 +83,7 @@ go test -tags=e2e -v -count=1 ./test/e2e/  # KWOK E2E suite (requires kwokctl)
 
 - **Active-Passive HA only:** Adding replicas improves availability (~2–15s failover), not scheduling throughput. Clusters beyond ~2,000 GPU nodes should split the rebalancer into a standalone Deployment (see [docs/ha-and-scalability.md](docs/ha-and-scalability.md)).
 - **Slow convergence by design:** The rebalancer runs on a calm periodic loop (`10m` default) with a cluster-wide etcd-persisted cooldown (`15m` default) and fails closed on control-plane read errors—trading fast convergence for zero end-user disruption.
-- **Multi-replica workloads only for rebalancing:** Single-replica (`replicas: 1`) and standalone Pods are never evicted, preventing full-service downtime during LLM weight cold-starts.
+- **Multi-replica workloads only for rebalancing:** Single-replica (`replicas: 1`), standalone Pods, and Pods with `hostPath` or generic `ephemeral` volumes are never evicted; PVCs/CSI volumes are validated through `kube-scheduler`'s `VolumeBinding`, `VolumeRestrictions`, `VolumeZone`, and `NodeVolumeLimits` filters before eviction.
 - **Single-node workloads only:** Multi-node distributed training / gang scheduling (InfiniBand/RoCE across nodes) and fractional GPU sharing (MIG/MPS/time-slicing) are intentionally out of scope.
 - **External node metadata & autoscaling:** `gsched` consumes `gsched.io/*` node labels/annotations and delegates node provisioning to Cluster Autoscaler or Karpenter.
 

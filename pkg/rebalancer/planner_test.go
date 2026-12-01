@@ -7,6 +7,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -576,6 +577,416 @@ func TestPlan(t *testing.T) {
 		plan := Plan(now, baseCfg, snap)
 		if len(plan) != 1 || plan[0].Pod.Name != "llama-8b-1" {
 			t.Fatalf("expected healthy pod to rebalance despite CrashLoopBackOff, stale unready, and stale terminating pods, got %+v", plan)
+		}
+	})
+
+	t.Run("rebalances shared network PVC while blocking incompatible zonal PVC, local PV, CSI volume limits, and hostPath", func(t *testing.T) {
+		// 1. Shared ReadOnlyMany network PVC (e.g. EFS/Filestore model weights, no nodeAffinity) -> MUST rebalance.
+		boundAnno := map[string]string{"pv.kubernetes.io/bind-completed": "yes"}
+		sharedPVC := &v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "shared-models", Namespace: "default", Annotations: boundAnno},
+			Spec: v1.PersistentVolumeClaimSpec{
+				AccessModes: []v1.PersistentVolumeAccessMode{v1.ReadOnlyMany},
+				VolumeName:  "pv-shared-models",
+			},
+			Status: v1.PersistentVolumeClaimStatus{Phase: v1.ClaimBound},
+		}
+		sharedPV := &v1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "pv-shared-models"},
+			Spec: v1.PersistentVolumeSpec{
+				AccessModes: []v1.PersistentVolumeAccessMode{v1.ReadOnlyMany},
+				Capacity:    v1.ResourceList{v1.ResourceStorage: resource.MustParse("500Gi")},
+				PersistentVolumeSource: v1.PersistentVolumeSource{
+					NFS: &v1.NFSVolumeSource{Server: "nfs.internal", Path: "/models"},
+				},
+			},
+			Status: v1.PersistentVolumeStatus{Phase: v1.VolumeBound},
+		}
+
+		// 2. Zonal EBS/PD PVC bound to zone-a -> MUST NOT move to cheaper Spot node in zone-b.
+		zonalPVC := &v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "zonal-weights", Namespace: "default", Annotations: boundAnno},
+			Spec: v1.PersistentVolumeClaimSpec{
+				AccessModes: []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce},
+				VolumeName:  "pv-zonal-a",
+			},
+			Status: v1.PersistentVolumeClaimStatus{Phase: v1.ClaimBound},
+		}
+		zonalPV := &v1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "pv-zonal-a"},
+			Spec: v1.PersistentVolumeSpec{
+				AccessModes: []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce},
+				Capacity:    v1.ResourceList{v1.ResourceStorage: resource.MustParse("100Gi")},
+				PersistentVolumeSource: v1.PersistentVolumeSource{
+					CSI: &v1.CSIPersistentVolumeSource{Driver: "ebs.csi.aws.com", VolumeHandle: "vol-zonal-a"},
+				},
+				NodeAffinity: &v1.VolumeNodeAffinity{
+					Required: &v1.NodeSelector{
+						NodeSelectorTerms: []v1.NodeSelectorTerm{{
+							MatchExpressions: []v1.NodeSelectorRequirement{{
+								Key:      "topology.kubernetes.io/zone",
+								Operator: v1.NodeSelectorOpIn,
+								Values:   []string{"us-east-1a"},
+							}},
+						}},
+					},
+				},
+			},
+			Status: v1.PersistentVolumeStatus{Phase: v1.VolumeBound},
+		}
+
+		// 3. Local PV pinned to gpu-l4-od-1 -> MUST NOT move to any other node.
+		localPVC := &v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "local-nvme", Namespace: "default", Annotations: boundAnno},
+			Spec: v1.PersistentVolumeClaimSpec{
+				AccessModes: []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce},
+				VolumeName:  "pv-local-od1",
+			},
+			Status: v1.PersistentVolumeClaimStatus{Phase: v1.ClaimBound},
+		}
+		localPV := &v1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "pv-local-od1"},
+			Spec: v1.PersistentVolumeSpec{
+				AccessModes: []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce},
+				Capacity:    v1.ResourceList{v1.ResourceStorage: resource.MustParse("200Gi")},
+				PersistentVolumeSource: v1.PersistentVolumeSource{
+					Local: &v1.LocalVolumeSource{Path: "/mnt/nvme0"},
+				},
+				NodeAffinity: &v1.VolumeNodeAffinity{
+					Required: &v1.NodeSelector{
+						NodeSelectorTerms: []v1.NodeSelectorTerm{{
+							MatchExpressions: []v1.NodeSelectorRequirement{{
+								Key:      "kubernetes.io/hostname",
+								Operator: v1.NodeSelectorOpIn,
+								Values:   []string{"gpu-l4-od-1"},
+							}},
+						}},
+					},
+				},
+			},
+			Status: v1.PersistentVolumeStatus{Phase: v1.VolumeBound},
+		}
+
+		odZoneA := testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 8)
+		odZoneA.Labels["topology.kubernetes.io/zone"] = "us-east-1a"
+		odZoneA.Labels["kubernetes.io/hostname"] = "gpu-l4-od-1"
+
+		spotZoneB := testNode("gpu-l4-spot-b", "L4", 24, "pcie", "spot", "0.28", 8)
+		spotZoneB.Labels["topology.kubernetes.io/zone"] = "us-east-1b"
+		spotZoneB.Labels["kubernetes.io/hostname"] = "gpu-l4-spot-b"
+
+		sharedPod := testPod("shared-pvc-pod", "gpu-l4-od-1", "rs-shared", 1, 10*time.Minute, now, spotPrefs)
+		sharedPod.Spec.Volumes = []v1.Volume{
+			{Name: "models", VolumeSource: v1.VolumeSource{PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: "shared-models"}}},
+		}
+
+		zonalPod := testPod("zonal-pvc-pod", "gpu-l4-od-1", "rs-zonal", 1, 10*time.Minute, now, spotPrefs)
+		zonalPod.Spec.Volumes = []v1.Volume{
+			{Name: "weights", VolumeSource: v1.VolumeSource{PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: "zonal-weights"}}},
+		}
+
+		localPod := testPod("local-pv-pod", "gpu-l4-od-1", "rs-local", 1, 10*time.Minute, now, spotPrefs)
+		localPod.Spec.Volumes = []v1.Volume{
+			{Name: "nvme", VolumeSource: v1.VolumeSource{PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: "local-nvme"}}},
+		}
+
+		hostPathPod := testPod("hostpath-pod", "gpu-l4-od-1", "rs-hp", 1, 10*time.Minute, now, spotPrefs)
+		hostPathPod.Spec.Volumes = []v1.Volume{
+			{Name: "local", VolumeSource: v1.VolumeSource{HostPath: &v1.HostPathVolumeSource{Path: "/mnt/nvme"}}},
+		}
+
+		cfg := baseCfg
+		cfg.MaxEvictionsPercent = 100
+
+		snap := ClusterSnapshot{
+			Nodes: []*v1.Node{odZoneA, spotZoneB},
+			ReplicaSets: []*appsv1.ReplicaSet{
+				testRS("rs-shared", 2, 2),
+				testRS("rs-zonal", 2, 2),
+				testRS("rs-local", 2, 2),
+				testRS("rs-hp", 2, 2),
+			},
+			Pods: []*v1.Pod{sharedPod, zonalPod, localPod, hostPathPod},
+			PVCs: []*v1.PersistentVolumeClaim{sharedPVC, zonalPVC, localPVC},
+			PVs:  []*v1.PersistentVolume{sharedPV, zonalPV, localPV},
+		}
+
+		plan := Plan(now, cfg, snap)
+		if len(plan) != 1 || plan[0].Pod.Name != "shared-pvc-pod" || plan[0].ToNode != "gpu-l4-spot-b" {
+			t.Fatalf("expected only shared-pvc-pod to rebalance to gpu-l4-spot-b, got %+v", plan)
+		}
+
+		// Adding a cheaper Spot node in zone-a allows zonal-pvc-pod to rebalance too (local-pv-pod & hostpath-pod stay blocked).
+		spotZoneA := testNode("gpu-l4-spot-a", "L4", 24, "pcie", "spot", "0.28", 8)
+		spotZoneA.Labels["topology.kubernetes.io/zone"] = "us-east-1a"
+		spotZoneA.Labels["kubernetes.io/hostname"] = "gpu-l4-spot-a"
+		snap.Nodes = append(snap.Nodes, spotZoneA)
+
+		plan = Plan(now, cfg, snap)
+		if len(plan) != 2 {
+			t.Fatalf("expected shared-pvc-pod and zonal-pvc-pod to rebalance when zone-a spot node exists, got %d: %+v", len(plan), plan)
+		}
+		for _, c := range plan {
+			if c.Pod.Name == "zonal-pvc-pod" && c.ToNode != "gpu-l4-spot-a" {
+				t.Fatalf("expected zonal-pvc-pod to target gpu-l4-spot-a, got %s", c.ToNode)
+			}
+			if c.Pod.Name == "local-pv-pod" || c.Pod.Name == "hostpath-pod" {
+				t.Fatalf("expected %s to remain blocked, but it was selected", c.Pod.Name)
+			}
+		}
+	})
+
+	t.Run("respects CSI NodeVolumeLimits when target node is at max attached volumes", func(t *testing.T) {
+		maxOne := int32(1)
+		boundAnno := map[string]string{"pv.kubernetes.io/bind-completed": "yes"}
+		pvcExisting := &v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "pvc-existing", Namespace: "default", Annotations: boundAnno},
+			Spec:       v1.PersistentVolumeClaimSpec{VolumeName: "pv-existing"},
+			Status:     v1.PersistentVolumeClaimStatus{Phase: v1.ClaimBound},
+		}
+		pvExisting := &v1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "pv-existing"},
+			Spec: v1.PersistentVolumeSpec{
+				Capacity: v1.ResourceList{v1.ResourceStorage: resource.MustParse("50Gi")},
+				PersistentVolumeSource: v1.PersistentVolumeSource{
+					CSI: &v1.CSIPersistentVolumeSource{Driver: "ebs.csi.aws.com", VolumeHandle: "vol-existing"},
+				},
+			},
+			Status: v1.PersistentVolumeStatus{Phase: v1.VolumeBound},
+		}
+		pvcCandidate := &v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "pvc-cand", Namespace: "default", Annotations: boundAnno},
+			Spec:       v1.PersistentVolumeClaimSpec{VolumeName: "pv-cand"},
+			Status:     v1.PersistentVolumeClaimStatus{Phase: v1.ClaimBound},
+		}
+		pvCandidate := &v1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "pv-cand"},
+			Spec: v1.PersistentVolumeSpec{
+				Capacity: v1.ResourceList{v1.ResourceStorage: resource.MustParse("50Gi")},
+				PersistentVolumeSource: v1.PersistentVolumeSource{
+					CSI: &v1.CSIPersistentVolumeSource{Driver: "ebs.csi.aws.com", VolumeHandle: "vol-cand"},
+				},
+			},
+			Status: v1.PersistentVolumeStatus{Phase: v1.VolumeBound},
+		}
+
+		// Target Spot node has CSI attachment limit = 1 and already runs a pod using pvc-existing.
+		csiNodeSpot := &storagev1.CSINode{
+			ObjectMeta: metav1.ObjectMeta{Name: "gpu-l4-spot-2"},
+			Spec: storagev1.CSINodeSpec{
+				Drivers: []storagev1.CSINodeDriver{{
+					Name:        "ebs.csi.aws.com",
+					NodeID:      "i-spot-2",
+					Allocatable: &storagev1.VolumeNodeResources{Count: &maxOne},
+				}},
+			},
+		}
+
+		existingOnSpot := testPod("existing-spot", "gpu-l4-spot-2", "rs-existing", 1, 10*time.Minute, now, spotPrefs)
+		existingOnSpot.Spec.Volumes = []v1.Volume{
+			{Name: "v1", VolumeSource: v1.VolumeSource{PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-existing"}}},
+		}
+		candOnOD := testPod("cand-od", "gpu-l4-od-1", "rs-cand", 1, 10*time.Minute, now, spotPrefs)
+		candOnOD.Spec.Volumes = []v1.Volume{
+			{Name: "v2", VolumeSource: v1.VolumeSource{PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-cand"}}},
+		}
+
+		snap := ClusterSnapshot{
+			Nodes: []*v1.Node{
+				testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4),
+				testNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.28", 4),
+			},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("rs-existing", 2, 2), testRS("rs-cand", 2, 2)},
+			Pods:        []*v1.Pod{existingOnSpot, candOnOD},
+			PVCs:        []*v1.PersistentVolumeClaim{pvcExisting, pvcCandidate},
+			PVs:         []*v1.PersistentVolume{pvExisting, pvCandidate},
+			CSINodes:    []*storagev1.CSINode{csiNodeSpot},
+		}
+
+		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
+			t.Fatalf("expected 0 evictions when target node exceeds CSI NodeVolumeLimits, got %+v", plan)
+		}
+	})
+
+	t.Run("respects dangling VolumeAttachment without a Pod on target node", func(t *testing.T) {
+		maxOne := int32(1)
+		boundAnno := map[string]string{"pv.kubernetes.io/bind-completed": "yes"}
+		pvDetachingName := "pv-detaching"
+		pvDetaching := &v1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: pvDetachingName},
+			Spec: v1.PersistentVolumeSpec{
+				Capacity: v1.ResourceList{v1.ResourceStorage: resource.MustParse("50Gi")},
+				PersistentVolumeSource: v1.PersistentVolumeSource{
+					CSI: &v1.CSIPersistentVolumeSource{Driver: "ebs.csi.aws.com", VolumeHandle: "vol-detaching"},
+				},
+			},
+			Status: v1.PersistentVolumeStatus{Phase: v1.VolumeBound},
+		}
+		pvcCand := &v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "pvc-cand", Namespace: "default", Annotations: boundAnno},
+			Spec:       v1.PersistentVolumeClaimSpec{VolumeName: "pv-cand"},
+			Status:     v1.PersistentVolumeClaimStatus{Phase: v1.ClaimBound},
+		}
+		pvCand := &v1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "pv-cand"},
+			Spec: v1.PersistentVolumeSpec{
+				Capacity: v1.ResourceList{v1.ResourceStorage: resource.MustParse("50Gi")},
+				PersistentVolumeSource: v1.PersistentVolumeSource{
+					CSI: &v1.CSIPersistentVolumeSource{Driver: "ebs.csi.aws.com", VolumeHandle: "vol-cand"},
+				},
+			},
+			Status: v1.PersistentVolumeStatus{Phase: v1.VolumeBound},
+		}
+		csiNodeSpot := &storagev1.CSINode{
+			ObjectMeta: metav1.ObjectMeta{Name: "gpu-l4-spot-2"},
+			Spec: storagev1.CSINodeSpec{
+				Drivers: []storagev1.CSINodeDriver{{
+					Name:        "ebs.csi.aws.com",
+					NodeID:      "i-spot-2",
+					Allocatable: &storagev1.VolumeNodeResources{Count: &maxOne},
+				}},
+			},
+		}
+		// Dangling VolumeAttachment (e.g. delayed detach) with NO running Pod on gpu-l4-spot-2.
+		danglingVA := &storagev1.VolumeAttachment{
+			ObjectMeta: metav1.ObjectMeta{Name: "csi-att-detaching"},
+			Spec: storagev1.VolumeAttachmentSpec{
+				Attacher: "ebs.csi.aws.com",
+				NodeName: "gpu-l4-spot-2",
+				Source:   storagev1.VolumeAttachmentSource{PersistentVolumeName: &pvDetachingName},
+			},
+			Status: storagev1.VolumeAttachmentStatus{Attached: true},
+		}
+
+		candOnOD := testPod("cand-od", "gpu-l4-od-1", "rs-cand", 1, 10*time.Minute, now, spotPrefs)
+		candOnOD.Spec.Volumes = []v1.Volume{
+			{Name: "v2", VolumeSource: v1.VolumeSource{PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-cand"}}},
+		}
+
+		snap := ClusterSnapshot{
+			Nodes: []*v1.Node{
+				testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4),
+				testNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.28", 4),
+			},
+			ReplicaSets:       []*appsv1.ReplicaSet{testRS("rs-cand", 2, 2)},
+			Pods:              []*v1.Pod{candOnOD},
+			PVCs:              []*v1.PersistentVolumeClaim{pvcCand},
+			PVs:               []*v1.PersistentVolume{pvDetaching, pvCand},
+			CSINodes:          []*storagev1.CSINode{csiNodeSpot},
+			VolumeAttachments: []*storagev1.VolumeAttachment{danglingVA},
+		}
+
+		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
+			t.Fatalf("expected 0 evictions when dangling VolumeAttachment exhausts CSI limit, got %+v", plan)
+		}
+	})
+
+	t.Run("excludes pods with generic ephemeral volumes even when existing generated PVC is bound", func(t *testing.T) {
+		boundAnno := map[string]string{"pv.kubernetes.io/bind-completed": "yes"}
+		ephemeralPod := testPod("eph-pod", "gpu-l4-od-1", "rs-eph", 1, 10*time.Minute, now, spotPrefs)
+		ephemeralPod.Spec.Volumes = []v1.Volume{
+			{
+				Name: "scratch",
+				VolumeSource: v1.VolumeSource{
+					Ephemeral: &v1.EphemeralVolumeSource{
+						VolumeClaimTemplate: &v1.PersistentVolumeClaimTemplate{
+							Spec: v1.PersistentVolumeClaimSpec{
+								AccessModes: []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce},
+							},
+						},
+					},
+				},
+			},
+		}
+		// Existing generated claim owned by eph-pod: replacement pod would need fresh provisioning.
+		isController := true
+		oldGeneratedPVC := &v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "eph-pod-scratch",
+				Namespace:   "default",
+				Annotations: boundAnno,
+				OwnerReferences: []metav1.OwnerReference{{
+					Kind:       "Pod",
+					Name:       ephemeralPod.Name,
+					UID:        ephemeralPod.UID,
+					Controller: &isController,
+				}},
+			},
+			Spec:   v1.PersistentVolumeClaimSpec{VolumeName: "pv-old-eph"},
+			Status: v1.PersistentVolumeClaimStatus{Phase: v1.ClaimBound},
+		}
+		oldPV := &v1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "pv-old-eph"},
+			Spec: v1.PersistentVolumeSpec{
+				Capacity: v1.ResourceList{v1.ResourceStorage: resource.MustParse("50Gi")},
+				PersistentVolumeSource: v1.PersistentVolumeSource{
+					CSI: &v1.CSIPersistentVolumeSource{Driver: "ebs.csi.aws.com", VolumeHandle: "vol-old-eph"},
+				},
+			},
+			Status: v1.PersistentVolumeStatus{Phase: v1.VolumeBound},
+		}
+
+		snap := ClusterSnapshot{
+			Nodes: []*v1.Node{
+				testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4),
+				testNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.28", 4),
+			},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("rs-eph", 2, 2)},
+			Pods:        []*v1.Pod{ephemeralPod},
+			PVCs:        []*v1.PersistentVolumeClaim{oldGeneratedPVC},
+			PVs:         []*v1.PersistentVolume{oldPV},
+		}
+
+		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
+			t.Fatalf("expected 0 evictions for pod with generic ephemeral volume, got %+v", plan)
+		}
+	})
+
+	t.Run("skips shared ReadWriteOnce PVC across two replicas on source node to avoid Multi-Attach", func(t *testing.T) {
+		boundAnno := map[string]string{"pv.kubernetes.io/bind-completed": "yes"}
+		rwoPVC := &v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "shared-rwo", Namespace: "default", Annotations: boundAnno},
+			Spec: v1.PersistentVolumeClaimSpec{
+				AccessModes: []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce},
+				VolumeName:  "pv-shared-rwo",
+			},
+			Status: v1.PersistentVolumeClaimStatus{Phase: v1.ClaimBound},
+		}
+		rwoPV := &v1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "pv-shared-rwo"},
+			Spec: v1.PersistentVolumeSpec{
+				AccessModes: []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce},
+				Capacity:    v1.ResourceList{v1.ResourceStorage: resource.MustParse("100Gi")},
+				PersistentVolumeSource: v1.PersistentVolumeSource{
+					CSI: &v1.CSIPersistentVolumeSource{Driver: "ebs.csi.aws.com", VolumeHandle: "vol-shared-rwo"},
+				},
+			},
+			Status: v1.PersistentVolumeStatus{Phase: v1.VolumeBound},
+		}
+
+		// Two replicas on gpu-l4-od-1 sharing the same RWO PVC.
+		rep1 := testPod("rwo-rep-1", "gpu-l4-od-1", "rs-rwo", 1, 10*time.Minute, now, spotPrefs)
+		rep1.Spec.Volumes = []v1.Volume{
+			{Name: "weights", VolumeSource: v1.VolumeSource{PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: "shared-rwo"}}},
+		}
+		rep2 := testPod("rwo-rep-2", "gpu-l4-od-1", "rs-rwo", 1, 10*time.Minute, now, spotPrefs)
+		rep2.Spec.Volumes = []v1.Volume{
+			{Name: "weights", VolumeSource: v1.VolumeSource{PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: "shared-rwo"}}},
+		}
+
+		snap := ClusterSnapshot{
+			Nodes: []*v1.Node{
+				testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4),
+				testNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.28", 4),
+			},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("rs-rwo", 2, 2)},
+			Pods:        []*v1.Pod{rep1, rep2},
+			PVCs:        []*v1.PersistentVolumeClaim{rwoPVC},
+			PVs:         []*v1.PersistentVolume{rwoPV},
+		}
+
+		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
+			t.Fatalf("expected 0 evictions for two replicas sharing a ReadWriteOnce PVC, got %+v", plan)
 		}
 	})
 }

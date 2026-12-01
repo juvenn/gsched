@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -29,6 +30,7 @@ import (
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/klog/v2"
+	schedconfig "k8s.io/kubernetes/pkg/scheduler/apis/config"
 )
 
 const (
@@ -52,6 +54,9 @@ type Runner struct {
 	podLister         corelisters.PodLister
 	nodeLister        corelisters.NodeLister
 	rsLister          appslisters.ReplicaSetLister
+	svcLister         corelisters.ServiceLister
+	rcLister          corelisters.ReplicationControllerLister
+	stsLister         appslisters.StatefulSetLister
 	nsLister          corelisters.NamespaceLister
 	pvcLister         corelisters.PersistentVolumeClaimLister
 	pvLister          corelisters.PersistentVolumeLister
@@ -70,6 +75,7 @@ type Runner struct {
 
 // StartFromEnv loads GSCHED_* configuration and, if enabled, starts the background rebalancer
 // sharing kube-scheduler's InformerFactory, ClientSet, and EventRecorder.
+// When schedulerProfile is non-nil, the rebalancer simulator uses that exact kube-scheduler profile.
 // When leader election is enabled and kubeConfig is non-nil, a dedicated low-QPS client with a
 // bounded request timeout is created lazily once to isolate Lease renewals from scheduler traffic.
 func StartFromEnv(
@@ -78,6 +84,7 @@ func StartFromEnv(
 	kubeConfig *restclient.Config,
 	informerFactory informers.SharedInformerFactory,
 	recorder events.EventRecorder,
+	schedulerProfile *schedconfig.KubeSchedulerProfile,
 ) error {
 	cfg, err := LoadConfigFromEnv()
 	if err != nil {
@@ -90,6 +97,7 @@ func StartFromEnv(
 	if client == nil || informerFactory == nil {
 		return fmt.Errorf("rebalancer requires non-nil client and informerFactory")
 	}
+	cfg.SchedulerProfile = schedulerProfile
 
 	var startErr error
 	started := false
@@ -131,6 +139,9 @@ func startRunner(
 	podInformer := informerFactory.Core().V1().Pods()
 	nodeInformer := informerFactory.Core().V1().Nodes()
 	rsInformer := informerFactory.Apps().V1().ReplicaSets()
+	svcInformer := informerFactory.Core().V1().Services()
+	rcInformer := informerFactory.Core().V1().ReplicationControllers()
+	stsInformer := informerFactory.Apps().V1().StatefulSets()
 	nsInformer := informerFactory.Core().V1().Namespaces()
 	pvcInformer := informerFactory.Core().V1().PersistentVolumeClaims()
 	pvInformer := informerFactory.Core().V1().PersistentVolumes()
@@ -151,6 +162,9 @@ func startRunner(
 		podLister:         podInformer.Lister(),
 		nodeLister:        nodeInformer.Lister(),
 		rsLister:          rsInformer.Lister(),
+		svcLister:         svcInformer.Lister(),
+		rcLister:          rcInformer.Lister(),
+		stsLister:         stsInformer.Lister(),
 		nsLister:          nsInformer.Lister(),
 		pvcLister:         pvcInformer.Lister(),
 		pvLister:          pvInformer.Lister(),
@@ -164,6 +178,9 @@ func startRunner(
 			podInformer.Informer().HasSynced,
 			nodeInformer.Informer().HasSynced,
 			rsInformer.Informer().HasSynced,
+			svcInformer.Informer().HasSynced,
+			rcInformer.Informer().HasSynced,
+			stsInformer.Informer().HasSynced,
 			nsInformer.Informer().HasSynced,
 			pvcInformer.Informer().HasSynced,
 			pvInformer.Informer().HasSynced,
@@ -364,6 +381,27 @@ func (r *Runner) RunOnce(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listing replicasets: %w", err)
 	}
+	var services []*v1.Service
+	if r.svcLister != nil {
+		services, err = r.svcLister.List(labels.Everything())
+		if err != nil {
+			return fmt.Errorf("listing services: %w", err)
+		}
+	}
+	var replicationControllers []*v1.ReplicationController
+	if r.rcLister != nil {
+		replicationControllers, err = r.rcLister.List(labels.Everything())
+		if err != nil {
+			return fmt.Errorf("listing replicationcontrollers: %w", err)
+		}
+	}
+	var statefulSets []*appsv1.StatefulSet
+	if r.stsLister != nil {
+		statefulSets, err = r.stsLister.List(labels.Everything())
+		if err != nil {
+			return fmt.Errorf("listing statefulsets: %w", err)
+		}
+	}
 	var namespaces []*v1.Namespace
 	if r.nsLister != nil {
 		namespaces, err = r.nsLister.List(labels.Everything())
@@ -422,17 +460,20 @@ func (r *Runner) RunOnce(ctx context.Context) error {
 	}
 
 	plan := Plan(now, r.cfg, ClusterSnapshot{
-		Nodes:                nodes,
-		Pods:                 pods,
-		ReplicaSets:          replicaSets,
-		Namespaces:           namespaces,
-		PVCs:                 pvcs,
-		PVs:                  pvs,
-		StorageClasses:       storageClasses,
-		CSINodes:             csiNodes,
-		CSIDrivers:           csiDrivers,
-		CSIStorageCapacities: csiCapacities,
-		VolumeAttachments:    volumeAttachments,
+		Nodes:                  nodes,
+		Pods:                   pods,
+		ReplicaSets:            replicaSets,
+		Services:               services,
+		ReplicationControllers: replicationControllers,
+		StatefulSets:           statefulSets,
+		Namespaces:             namespaces,
+		PVCs:                   pvcs,
+		PVs:                    pvs,
+		StorageClasses:         storageClasses,
+		CSINodes:               csiNodes,
+		CSIDrivers:             csiDrivers,
+		CSIStorageCapacities:   csiCapacities,
+		VolumeAttachments:      volumeAttachments,
 	})
 
 	if len(plan) == 0 {

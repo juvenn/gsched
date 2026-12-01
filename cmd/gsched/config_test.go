@@ -46,4 +46,17 @@ func TestSchedulerConfigYAML(t *testing.T) {
 	if !foundScore {
 		t.Fatalf("expected %s enabled in Score with weight 10, got %+v", plugin.Name, p.Score.Enabled)
 	}
+
+	loaded, err := loadSchedulerProfileFromArgs([]string{"--config=" + cfgPath}, "gsched")
+	if err != nil {
+		t.Fatalf("loadSchedulerProfileFromArgs() error: %v", err)
+	}
+	if loaded == nil || loaded.SchedulerName != "gsched" {
+		t.Fatalf("expected loaded profile gsched, got %+v", loaded)
+	}
+
+	// Repeated --config flags must use the last value before "--", matching pflag semantics.
+	if got := extractConfigFlag([]string{"--config=first.yaml", "--config", "second.yaml", "--", "--config=ignored.yaml"}); got != "second.yaml" {
+		t.Fatalf("expected last --config flag before -- (second.yaml), got %q", got)
+	}
 }

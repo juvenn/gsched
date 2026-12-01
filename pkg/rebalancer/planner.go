@@ -11,7 +11,6 @@ import (
 	"k8s.io/klog/v2"
 
 	"gsched/pkg/api"
-	"gsched/pkg/plugin"
 )
 
 const (
@@ -25,17 +24,20 @@ const (
 
 // ClusterSnapshot is an immutable point-in-time view of cluster objects used by the planner.
 type ClusterSnapshot struct {
-	Nodes                []*v1.Node
-	Pods                 []*v1.Pod
-	ReplicaSets          []*appsv1.ReplicaSet
-	Namespaces           []*v1.Namespace
-	PVCs                 []*v1.PersistentVolumeClaim
-	PVs                  []*v1.PersistentVolume
-	StorageClasses       []*storagev1.StorageClass
-	CSINodes             []*storagev1.CSINode
-	CSIDrivers           []*storagev1.CSIDriver
-	CSIStorageCapacities []*storagev1.CSIStorageCapacity
-	VolumeAttachments    []*storagev1.VolumeAttachment
+	Nodes                  []*v1.Node
+	Pods                   []*v1.Pod
+	ReplicaSets            []*appsv1.ReplicaSet
+	Services               []*v1.Service
+	ReplicationControllers []*v1.ReplicationController
+	StatefulSets           []*appsv1.StatefulSet
+	Namespaces             []*v1.Namespace
+	PVCs                   []*v1.PersistentVolumeClaim
+	PVs                    []*v1.PersistentVolume
+	StorageClasses         []*storagev1.StorageClass
+	CSINodes               []*storagev1.CSINode
+	CSIDrivers             []*storagev1.CSIDriver
+	CSIStorageCapacities   []*storagev1.CSIStorageCapacity
+	VolumeAttachments      []*storagev1.VolumeAttachment
 }
 
 // EvictionCandidate describes a single Pod selected for safe rebalancing eviction.
@@ -215,7 +217,7 @@ func Plan(now time.Time, cfg Config, snap ClusterSnapshot) []EvictionCandidate {
 
 		if sim == nil {
 			var err error
-			sim, err = newFilterSimulator(snap)
+			sim, err = newFilterSimulator(snap, cfg.SchedulerProfile)
 			if err != nil {
 				klog.ErrorS(err, "Failed to build filter simulator; skipping rebalance cycle")
 				return nil
@@ -244,7 +246,7 @@ func Plan(now time.Time, cfg Config, snap ClusterSnapshot) []EvictionCandidate {
 	})
 
 	// 7. Greedily pick up to remainingBudget, at most 1 per workload (Deployment or standalone ReplicaSet),
-	// reserving target capacity in the simulator.
+	// reserving target capacity in the simulator and recomputing the winning target + savings after prior reservations.
 	evictedWorkload := make(map[string]bool)
 	var selected []EvictionCandidate
 	for _, cand := range candidates {
@@ -254,10 +256,22 @@ func Plan(now time.Time, cfg Config, snap ClusterSnapshot) []EvictionCandidate {
 		if evictedWorkload[cand.WorkloadKey] {
 			continue
 		}
-		if !sim.canFitOnNode(cand.Pod, cand.FromNode, cand.ToNode) {
-			continue
+		if len(selected) > 0 {
+			req, err := api.ParsePodGPURequirements(cand.Pod)
+			if err != nil {
+				continue
+			}
+			curNode, ok := gpuNodes[cand.FromNode]
+			if !ok {
+				continue
+			}
+			recomputed, found := bestTargetForPod(cand.Pod, cand.WorkloadKey, req, curNode, gpuNodes, sim, cfg)
+			if !found {
+				continue
+			}
+			cand = recomputed
 		}
-		sim.reservePod(cand.Pod, cand.FromNode, cand.ToNode)
+		sim.reservePod(cand.Pod, cand.ToNode)
 		evictedWorkload[cand.WorkloadKey] = true
 		selected = append(selected, cand)
 	}
@@ -274,53 +288,24 @@ func bestTargetForPod(
 	sim *filterSimulator,
 	cfg Config,
 ) (EvictionCandidate, bool) {
-	feasible := sim.feasibleNodes(pod, currentNode.node.Name, gpuNodes)
-	if len(feasible) == 0 {
+	targetScores, currentScore, currentFeasible := sim.scoreFeasibleNodes(pod, currentNode.node.Name, gpuNodes)
+	if len(targetScores) == 0 {
 		return EvictionCandidate{}, false
 	}
 
-	// Simulate GPUScheduler's exact scoring across currentNode (as if pod were rescheduled) + eligible target nodes.
-	currentUsedWithoutPod := currentNode.usedGPUs - req.RequestedGPUs
-	if currentUsedWithoutPod < 0 {
-		currentUsedWithoutPod = 0
-	}
-
-	scoreInputs := []plugin.NodeScoreInput{
-		{
-			Name:      currentNode.node.Name,
-			GPU:       currentNode.gpu,
-			TotalGPUs: currentNode.totalGPUs,
-			UsedGPUs:  currentUsedWithoutPod,
-		},
-	}
-
-	eligibleTargets := make([]*gpuNodeState, 0, len(feasible))
-	for _, candidate := range gpuNodes {
-		if candidate.node.Name == currentNode.node.Name {
-			continue
+	eligibleTargets := make([]*gpuNodeState, 0, len(targetScores))
+	for name := range targetScores {
+		if candidate, ok := gpuNodes[name]; ok {
+			eligibleTargets = append(eligibleTargets, candidate)
 		}
-		if !feasible[candidate.node.Name] {
-			continue
-		}
-		eligibleTargets = append(eligibleTargets, candidate)
-		scoreInputs = append(scoreInputs, plugin.NodeScoreInput{
-			Name:      candidate.node.Name,
-			GPU:       candidate.gpu,
-			TotalGPUs: candidate.totalGPUs,
-			UsedGPUs:  candidate.usedGPUs,
-		})
 	}
-
 	if len(eligibleTargets) == 0 {
 		return EvictionCandidate{}, false
 	}
 
-	scores := plugin.ScoreNodes(req, scoreInputs)
-	currentScore := scores[currentNode.node.Name]
-
-	// Find the highest-scoring eligible target (matching what gsched will pick after eviction).
+	// Find the highest-scoring eligible target under the full configured kube-scheduler Score pipeline.
 	sort.Slice(eligibleTargets, func(i, j int) bool {
-		si, sj := scores[eligibleTargets[i].node.Name], scores[eligibleTargets[j].node.Name]
+		si, sj := targetScores[eligibleTargets[i].node.Name], targetScores[eligibleTargets[j].node.Name]
 		if si != sj {
 			return si > sj
 		}
@@ -328,8 +313,8 @@ func bestTargetForPod(
 	})
 
 	winner := eligibleTargets[0]
-	if scores[winner.node.Name] <= currentScore {
-		// Prevent ping-pong: only evict if gsched strictly prefers the target node.
+	if currentFeasible && targetScores[winner.node.Name] <= currentScore {
+		// Prevent ping-pong: only evict if the full scoring pipeline strictly prefers the target node.
 		return EvictionCandidate{}, false
 	}
 

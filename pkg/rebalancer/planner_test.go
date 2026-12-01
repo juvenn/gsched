@@ -11,6 +11,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	schedconfig "k8s.io/kubernetes/pkg/scheduler/apis/config"
+	"k8s.io/kubernetes/pkg/scheduler/apis/config/scheme"
 
 	"gsched/pkg/api"
 )
@@ -987,6 +989,198 @@ func TestPlan(t *testing.T) {
 
 		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
 			t.Fatalf("expected 0 evictions for two replicas sharing a ReadWriteOnce PVC, got %+v", plan)
+		}
+	})
+
+	t.Run("does not evict when default kube-scheduler scorers outweigh GPUScheduler gain", func(t *testing.T) {
+		// Both nodes are On-Demand L4 (25% cost savings: $0.70 -> $0.52), so GPUScheduler gives
+		// gpu-l4-cheap a modest edge (+35*10 = +350 pts under balanced profile, or +180 pts).
+		// However, gpu-l4-cheap carries a PreferNoSchedule taint (-300 pts) and the pod has a
+		// soft preferredDuringScheduling nodeAffinity favoring gpu-l4-od-1 (+200 pts).
+		// Combined default scorers (+500 pts for current node) outweigh GPUScheduler's gain,
+		// so the real scheduler would place the pod back on gpu-l4-od-1 -> must NOT evict!
+		od := testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4)
+		od.Labels["zone-pref"] = "primary"
+
+		cheaper := testNode("gpu-l4-cheap", "L4", 24, "pcie", "on-demand", "0.52", 4)
+		cheaper.Labels["zone-pref"] = "secondary"
+		cheaper.Spec.Taints = []v1.Taint{{
+			Key:    "avoid-me",
+			Value:  "true",
+			Effect: v1.TaintEffectPreferNoSchedule,
+		}}
+
+		odBalanced := map[string]string{
+			api.AnnotationMinVRAMGB:   "24",
+			api.AnnotationSpotPolicy:  "forbidden",
+			api.AnnotationCostProfile: "balanced",
+		}
+		pod := testPod("soft-pref-pod", "gpu-l4-od-1", "rs-soft", 1, 10*time.Minute, now, odBalanced)
+		pod.Spec.Affinity = &v1.Affinity{
+			NodeAffinity: &v1.NodeAffinity{
+				PreferredDuringSchedulingIgnoredDuringExecution: []v1.PreferredSchedulingTerm{{
+					Weight: 100,
+					Preference: v1.NodeSelectorTerm{
+						MatchExpressions: []v1.NodeSelectorRequirement{{
+							Key:      "zone-pref",
+							Operator: v1.NodeSelectorOpIn,
+							Values:   []string{"primary"},
+						}},
+					},
+				}},
+			},
+		}
+
+		snap := ClusterSnapshot{
+			Nodes:       []*v1.Node{od, cheaper},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("rs-soft", 2, 2)},
+			Pods:        []*v1.Pod{pod},
+		}
+
+		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
+			t.Fatalf("expected 0 evictions when PreferNoSchedule + soft NodeAffinity outweigh GPUScheduler gain, got %+v", plan)
+		}
+
+		// Removing the PreferNoSchedule taint and soft affinity lets GPUScheduler's 25% savings win cleanly.
+		cheaper.Spec.Taints = nil
+		pod.Spec.Affinity = nil
+		plan := Plan(now, baseCfg, snap)
+		if len(plan) != 1 || plan[0].ToNode != "gpu-l4-cheap" {
+			t.Fatalf("expected eviction to gpu-l4-cheap once competing soft scorers are removed, got %+v", plan)
+		}
+	})
+
+	t.Run("rebalances exclusively used ReadWriteOncePod PVC without stale usedPVCSet rejection", func(t *testing.T) {
+		boundAnno := map[string]string{"pv.kubernetes.io/bind-completed": "yes"}
+		rwopPVC := &v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "exclusive-rwop", Namespace: "default", Annotations: boundAnno},
+			Spec: v1.PersistentVolumeClaimSpec{
+				AccessModes: []v1.PersistentVolumeAccessMode{v1.ReadWriteOncePod},
+				VolumeName:  "pv-exclusive-rwop",
+			},
+			Status: v1.PersistentVolumeClaimStatus{Phase: v1.ClaimBound},
+		}
+		rwopPV := &v1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "pv-exclusive-rwop"},
+			Spec: v1.PersistentVolumeSpec{
+				AccessModes: []v1.PersistentVolumeAccessMode{v1.ReadWriteOncePod},
+				Capacity:    v1.ResourceList{v1.ResourceStorage: resource.MustParse("50Gi")},
+				PersistentVolumeSource: v1.PersistentVolumeSource{
+					CSI: &v1.CSIPersistentVolumeSource{Driver: "ebs.csi.aws.com", VolumeHandle: "vol-rwop"},
+				},
+			},
+			Status: v1.PersistentVolumeStatus{Phase: v1.VolumeBound},
+		}
+
+		pod := testPod("rwop-pod", "gpu-l4-od-1", "rs-rwop", 1, 10*time.Minute, now, spotPrefs)
+		pod.Spec.Volumes = []v1.Volume{
+			{Name: "weights", VolumeSource: v1.VolumeSource{PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: "exclusive-rwop"}}},
+		}
+
+		snap := ClusterSnapshot{
+			Nodes: []*v1.Node{
+				testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4),
+				testNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.28", 4),
+			},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("rs-rwop", 2, 2)},
+			Pods:        []*v1.Pod{pod},
+			PVCs:        []*v1.PersistentVolumeClaim{rwopPVC},
+			PVs:         []*v1.PersistentVolume{rwopPV},
+		}
+
+		plan := Plan(now, baseCfg, snap)
+		if len(plan) != 1 || plan[0].Pod.Name != "rwop-pod" || plan[0].ToNode != "gpu-l4-spot-2" {
+			t.Fatalf("expected exclusively used RWOP PVC pod to rebalance to gpu-l4-spot-2, got %+v", plan)
+		}
+	})
+
+	t.Run("honors customized KubeSchedulerProfile weights in simulator", func(t *testing.T) {
+		customYAML := `apiVersion: kubescheduler.config.k8s.io/v1
+kind: KubeSchedulerConfiguration
+profiles:
+  - schedulerName: gsched
+    plugins:
+      preFilter:
+        enabled:
+          - name: GPUScheduler
+      filter:
+        enabled:
+          - name: GPUScheduler
+      preScore:
+        enabled:
+          - name: GPUScheduler
+      score:
+        enabled:
+          - name: GPUScheduler
+            weight: 1
+`
+		obj, _, err := scheme.Codecs.UniversalDecoder().Decode([]byte(customYAML), nil, nil)
+		if err != nil {
+			t.Fatalf("decoding custom scheduler config: %v", err)
+		}
+		customProfile := &obj.(*schedconfig.KubeSchedulerConfiguration).Profiles[0]
+
+		spot := testNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.28", 4)
+		spot.Spec.Taints = []v1.Taint{{Key: "prefer-avoid", Value: "true", Effect: v1.TaintEffectPreferNoSchedule}}
+
+		snap := ClusterSnapshot{
+			Nodes:       []*v1.Node{testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4), spot},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("rs-custom", 2, 2)},
+			Pods:        []*v1.Pod{testPod("custom-pod", "gpu-l4-od-1", "rs-custom", 1, 10*time.Minute, now, spotPrefs)},
+		}
+
+		// With custom GPUScheduler weight=1 (max 100 pts), PreferNoSchedule (weight=3 -> 300 pts) wins on od-1 -> 0 evictions.
+		cfgLowWeight := baseCfg
+		cfgLowWeight.SchedulerProfile = customProfile
+		if plan := Plan(now, cfgLowWeight, snap); len(plan) != 0 {
+			t.Fatalf("expected 0 evictions with custom GPUScheduler weight=1 against PreferNoSchedule, got %+v", plan)
+		}
+
+		// With default weight=10 (850 vs 670 = +180? wait: spot has +400+ in GPUScheduler? Actually 850 vs 670+300=970,
+		// so verify higher custom weight=30 flips the decision to gpu-l4-spot-2).
+		highWeightProfile := customProfile.DeepCopy()
+		for i := range highWeightProfile.Plugins.Score.Enabled {
+			if highWeightProfile.Plugins.Score.Enabled[i].Name == "GPUScheduler" {
+				highWeightProfile.Plugins.Score.Enabled[i].Weight = 30
+			}
+		}
+		cfgHighWeight := baseCfg
+		cfgHighWeight.SchedulerProfile = highWeightProfile
+		if plan := Plan(now, cfgHighWeight, snap); len(plan) != 1 || plan[0].ToNode != "gpu-l4-spot-2" {
+			t.Fatalf("expected eviction to gpu-l4-spot-2 with custom GPUScheduler weight=30, got %+v", plan)
+		}
+	})
+
+	t.Run("recomputes winning target and savings for subsequent candidates after earlier reservation", func(t *testing.T) {
+		// Two 1-GPU pods on expensive od-1 ($0.70/hr):
+		//   - spot-1 ($0.28/hr) has only 1 free GPU -> Candidate 1 reserves it.
+		//   - spot-2 ($0.42/hr, 40% savings) has 2 free GPUs -> Candidate 2 initially ranked spot-1 as winner,
+		//     but after Candidate 1 reserves spot-1, Candidate 2 must recompute its winner to spot-2 ($0.28/hr savings)!
+		cfg := baseCfg
+		cfg.MaxEvictionsPercent = 100
+
+		snap := ClusterSnapshot{
+			Nodes: []*v1.Node{
+				testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4),
+				testNode("gpu-l4-spot-1", "L4", 24, "pcie", "spot", "0.28", 1),
+				testNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.42", 2),
+			},
+			ReplicaSets: []*appsv1.ReplicaSet{testRS("rs-1", 2, 2), testRS("rs-2", 2, 2)},
+			Pods: []*v1.Pod{
+				testPod("pod-1", "gpu-l4-od-1", "rs-1", 1, 10*time.Minute, now, spotPrefs),
+				testPod("pod-2", "gpu-l4-od-1", "rs-2", 1, 10*time.Minute, now, spotPrefs),
+			},
+		}
+
+		plan := Plan(now, cfg, snap)
+		if len(plan) != 2 {
+			t.Fatalf("expected 2 evictions (spot-1 then recomputed spot-2), got %d: %+v", len(plan), plan)
+		}
+		if plan[0].ToNode != "gpu-l4-spot-1" || plan[1].ToNode != "gpu-l4-spot-2" {
+			t.Fatalf("expected plan[0]->gpu-l4-spot-1 and recomputed plan[1]->gpu-l4-spot-2, got %+v", plan)
+		}
+		if plan[1].HourlySavingsUSD < 0.27 || plan[1].HourlySavingsUSD > 0.29 {
+			t.Fatalf("expected recomputed savings ~$0.28/hr for spot-2, got %.4f", plan[1].HourlySavingsUSD)
 		}
 	})
 }

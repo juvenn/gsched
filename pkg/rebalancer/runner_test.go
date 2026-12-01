@@ -345,7 +345,7 @@ func TestStartFromEnvSingleton(t *testing.T) {
 	factory := informers.NewSharedInformerFactory(client, 0)
 
 	for i := 0; i < 3; i++ {
-		if err := StartFromEnv(context.Background(), client, nil, factory, nil); err != nil {
+		if err := StartFromEnv(context.Background(), client, nil, factory, nil, nil); err != nil {
 			t.Fatalf("StartFromEnv() call %d error: %v", i+1, err)
 		}
 	}

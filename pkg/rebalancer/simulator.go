@@ -3,63 +3,76 @@ package rebalancer
 import (
 	"context"
 	"fmt"
+	"sort"
 	"sync"
 
 	v1 "k8s.io/api/core/v1"
-	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
+	"k8s.io/kubernetes/pkg/scheduler/apis/config/scheme"
 	schedcache "k8s.io/kubernetes/pkg/scheduler/backend/cache"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/defaultbinder"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/interpodaffinity"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodeaffinity"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodename"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodeports"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/noderesources"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodeunschedulable"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodevolumelimits"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/podtopologyspread"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/queuesort"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/tainttoleration"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumebinding"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumerestrictions"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumezone"
 	schedruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	"k8s.io/kubernetes/pkg/scheduler/metrics"
-	"k8s.io/klog/v2"
 
 	"gsched/pkg/plugin"
 )
 
+const defaultSchedulerConfigYAML = `apiVersion: kubescheduler.config.k8s.io/v1
+kind: KubeSchedulerConfiguration
+profiles:
+  - schedulerName: gsched
+    plugins:
+      preFilter:
+        enabled:
+          - name: GPUScheduler
+      filter:
+        enabled:
+          - name: GPUScheduler
+      preScore:
+        enabled:
+          - name: GPUScheduler
+      score:
+        enabled:
+          - name: GPUScheduler
+            weight: 10
+`
+
 var registerMetricsOnce sync.Once
 
-// filterSimulator runs the real kube-scheduler Filter plugins (taints, nodeAffinity,
-// resources, hostPorts, inter-pod affinity, podTopologySpread, volume binding/restrictions/
-// zones/CSI attachment limits, and GPUScheduler) against a private point-in-time cluster
-// snapshot so the rebalancer never drifts from the scheduler's feasibility decisions.
-type filterSimulator struct {
-	ctx               context.Context
-	cancel            context.CancelFunc
-	nodes             []*v1.Node
-	scheduledPods     []*v1.Pod
-	namespaces        []*v1.Namespace
-	pvcs              []*v1.PersistentVolumeClaim
-	pvs               []*v1.PersistentVolume
-	storageClass      []*storagev1.StorageClass
-	csiNodes          []*storagev1.CSINode
-	csiDrivers        []*storagev1.CSIDriver
-	csiCapacities     []*storagev1.CSIStorageCapacity
-	volumeAttachments []*storagev1.VolumeAttachment
-	snap              *schedcache.Snapshot
-	fwk               framework.Framework
+// swappableSnapshot implements framework.SharedLister backed by a replaceable *schedcache.Snapshot.
+// Swapping the snapshot when evaluating a candidate (with that candidate removed) or after a
+// reservation keeps NodeInfos, affinity lists, and StorageInfos (usedPVCSet for RWOP) completely
+// consistent without mutating NodeInfo in place or recreating the framework.
+type swappableSnapshot struct {
+	snap *schedcache.Snapshot
 }
 
-func newFilterSimulator(cluster ClusterSnapshot) (*filterSimulator, error) {
+func (s *swappableSnapshot) NodeInfos() framework.NodeInfoLister {
+	return s.snap.NodeInfos()
+}
+
+func (s *swappableSnapshot) StorageInfos() framework.StorageInfoLister {
+	return s.snap.StorageInfos()
+}
+
+// filterSimulator runs the real kube-scheduler PreFilter/Filter and PreScore/Score plugins
+// (using the configured scheduler profile or upstream defaults + GPUScheduler) against a
+// private point-in-time cluster snapshot so the rebalancer never drifts from actual scheduling.
+type filterSimulator struct {
+	ctx           context.Context
+	cancel        context.CancelFunc
+	nodes         []*v1.Node
+	scheduledPods []*v1.Pod
+	sharedSnap    *swappableSnapshot
+	fwk           framework.Framework
+}
+
+func newFilterSimulator(cluster ClusterSnapshot, customProfile *config.KubeSchedulerProfile) (*filterSimulator, error) {
 	registerMetricsOnce.Do(metrics.Register)
 
 	scheduledPods := make([]*v1.Pod, 0, len(cluster.Pods))
@@ -85,74 +98,79 @@ func newFilterSimulator(cluster ClusterSnapshot) (*filterSimulator, error) {
 		}
 	}
 
-	sim := &filterSimulator{
-		nodes:             cluster.Nodes,
-		scheduledPods:     scheduledPods,
-		namespaces:        namespaces,
-		pvcs:              cluster.PVCs,
-		pvs:               cluster.PVs,
-		storageClass:      cluster.StorageClasses,
-		csiNodes:          cluster.CSINodes,
-		csiDrivers:        cluster.CSIDrivers,
-		csiCapacities:     cluster.CSIStorageCapacities,
-		volumeAttachments: cluster.VolumeAttachments,
-	}
-	if err := sim.rebuild(); err != nil {
+	profile, err := buildSimulationProfile(customProfile)
+	if err != nil {
 		return nil, err
 	}
-	return sim, nil
-}
-
-func (s *filterSimulator) rebuild() error {
-	if s.cancel != nil {
-		s.cancel()
-	}
-
-	snap := schedcache.NewSnapshot(s.scheduledPods, s.nodes)
 
 	// Seed an in-memory fake Clientset + SharedInformerFactory with the point-in-time snapshot
-	// objects so informer-backed plugins (InterPodAffinity, VolumeBinding, VolumeRestrictions,
-	// VolumeZone, NodeVolumeLimits) populate their listers and AssumeCaches cleanly.
+	// objects so informer-backed plugins (InterPodAffinity, PodTopologySpread SystemDefaulting,
+	// VolumeBinding, VolumeRestrictions, VolumeZone, NodeVolumeLimits) populate their listers
+	// and AssumeCaches cleanly.
 	var objects []runtime.Object
-	for _, ns := range s.namespaces {
+	for _, ns := range namespaces {
 		if ns != nil {
 			objects = append(objects, ns)
 		}
 	}
-	for _, pvc := range s.pvcs {
+	for _, rs := range cluster.ReplicaSets {
+		if rs != nil {
+			objects = append(objects, rs)
+		}
+	}
+	for _, svc := range cluster.Services {
+		if svc != nil {
+			objects = append(objects, svc)
+		}
+	}
+	for _, rc := range cluster.ReplicationControllers {
+		if rc != nil {
+			objects = append(objects, rc)
+		}
+	}
+	for _, sts := range cluster.StatefulSets {
+		if sts != nil {
+			objects = append(objects, sts)
+		}
+	}
+	for _, pvc := range cluster.PVCs {
 		if pvc != nil {
 			objects = append(objects, pvc)
 		}
 	}
-	for _, pv := range s.pvs {
+	for _, pv := range cluster.PVs {
 		if pv != nil {
 			objects = append(objects, pv)
 		}
 	}
-	for _, sc := range s.storageClass {
+	for _, sc := range cluster.StorageClasses {
 		if sc != nil {
 			objects = append(objects, sc)
 		}
 	}
-	for _, cn := range s.csiNodes {
+	for _, cn := range cluster.CSINodes {
 		if cn != nil {
 			objects = append(objects, cn)
 		}
 	}
-	for _, cd := range s.csiDrivers {
+	for _, cd := range cluster.CSIDrivers {
 		if cd != nil {
 			objects = append(objects, cd)
 		}
 	}
-	for _, cap := range s.csiCapacities {
-		if cap != nil {
-			objects = append(objects, cap)
+	for _, c := range cluster.CSIStorageCapacities {
+		if c != nil {
+			objects = append(objects, c)
 		}
 	}
-	for _, va := range s.volumeAttachments {
+	for _, va := range cluster.VolumeAttachments {
 		if va != nil {
 			objects = append(objects, va)
 		}
+	}
+
+	sharedSnap := &swappableSnapshot{
+		snap: schedcache.NewSnapshot(scheduledPods, cluster.Nodes),
 	}
 
 	fakeClient := fake.NewSimpleClientset(objects...)
@@ -165,108 +183,45 @@ func (s *filterSimulator) rebuild() error {
 	fwk, err := schedruntime.NewFramework(
 		ctx,
 		reg,
-		newFilterSimulationProfile(),
+		profile,
 		schedruntime.WithClientSet(fakeClient),
-		schedruntime.WithSnapshotSharedLister(snap),
+		schedruntime.WithSnapshotSharedLister(sharedSnap),
 		schedruntime.WithInformerFactory(informerFactory),
 	)
 	if err != nil {
 		cancel()
-		return fmt.Errorf("creating filter simulation framework: %w", err)
+		return nil, fmt.Errorf("creating filter simulation framework: %w", err)
 	}
 
 	informerFactory.Start(ctx.Done())
 	informerFactory.WaitForCacheSync(ctx.Done())
 
-	s.ctx = ctx
-	s.cancel = cancel
-	s.snap = snap
-	s.fwk = fwk
-	return nil
+	return &filterSimulator{
+		ctx:           ctx,
+		cancel:        cancel,
+		nodes:         cluster.Nodes,
+		scheduledPods: scheduledPods,
+		sharedSnap:    sharedSnap,
+		fwk:           fwk,
+	}, nil
 }
 
-// newFilterSimulationProfile builds an allow-listed KubeSchedulerProfile containing the
-// core scheduling and storage PreFilter/Filter plugins used to verify node feasibility.
-func newFilterSimulationProfile() *config.KubeSchedulerProfile {
-	preFilterPlugins := []config.Plugin{
-		{Name: nodeaffinity.Name},
-		{Name: noderesources.Name},
-		{Name: nodeports.Name},
-		{Name: interpodaffinity.Name},
-		{Name: podtopologyspread.Name},
-		{Name: volumerestrictions.Name},
-		{Name: volumezone.Name},
-		{Name: nodevolumelimits.CSIName},
-		{Name: volumebinding.Name},
-		{Name: plugin.Name},
+// buildSimulationProfile returns a deep copy of custom if provided, or decodes the default
+// KubeSchedulerConfiguration (inheriting all upstream v1 defaults: SystemDefaulting for
+// PodTopologySpread, HardPodAffinityWeight=1, default score weights, plus GPUScheduler weight 10).
+func buildSimulationProfile(custom *config.KubeSchedulerProfile) (*config.KubeSchedulerProfile, error) {
+	if custom != nil {
+		return custom.DeepCopy(), nil
 	}
-	filterPlugins := []config.Plugin{
-		{Name: nodeunschedulable.Name},
-		{Name: nodename.Name},
-		{Name: tainttoleration.Name},
-		{Name: nodeaffinity.Name},
-		{Name: noderesources.Name},
-		{Name: nodeports.Name},
-		{Name: interpodaffinity.Name},
-		{Name: podtopologyspread.Name},
-		{Name: volumerestrictions.Name},
-		{Name: volumezone.Name},
-		{Name: nodevolumelimits.CSIName},
-		{Name: volumebinding.Name},
-		{Name: plugin.Name},
+	obj, _, err := scheme.Codecs.UniversalDecoder().Decode([]byte(defaultSchedulerConfigYAML), nil, nil)
+	if err != nil {
+		return nil, fmt.Errorf("decoding default simulation scheduler profile: %w", err)
 	}
-
-	return &config.KubeSchedulerProfile{
-		SchedulerName: "gsched-filters",
-		Plugins: &config.Plugins{
-			QueueSort: config.PluginSet{
-				Enabled: []config.Plugin{{Name: queuesort.Name}},
-			},
-			Bind: config.PluginSet{
-				Enabled: []config.Plugin{{Name: defaultbinder.Name}},
-			},
-			PreFilter: config.PluginSet{
-				Enabled: preFilterPlugins,
-			},
-			Filter: config.PluginSet{
-				Enabled: filterPlugins,
-			},
-		},
-		PluginConfig: []config.PluginConfig{
-			{
-				Name: noderesources.Name,
-				Args: &config.NodeResourcesFitArgs{
-					ScoringStrategy: &config.ScoringStrategy{
-						Type: config.LeastAllocated,
-						Resources: []config.ResourceSpec{
-							{Name: string(v1.ResourceCPU), Weight: 1},
-							{Name: string(v1.ResourceMemory), Weight: 1},
-						},
-					},
-				},
-			},
-			{
-				Name: nodeaffinity.Name,
-				Args: &config.NodeAffinityArgs{},
-			},
-			{
-				Name: interpodaffinity.Name,
-				Args: &config.InterPodAffinityArgs{},
-			},
-			{
-				Name: podtopologyspread.Name,
-				Args: &config.PodTopologySpreadArgs{
-					DefaultingType: config.ListDefaulting,
-				},
-			},
-			{
-				Name: volumebinding.Name,
-				Args: &config.VolumeBindingArgs{
-					BindTimeoutSeconds: 600,
-				},
-			},
-		},
+	cfg, ok := obj.(*config.KubeSchedulerConfiguration)
+	if !ok || len(cfg.Profiles) == 0 {
+		return nil, fmt.Errorf("unexpected decoded simulation scheduler config type %T", obj)
 	}
+	return cfg.Profiles[0].DeepCopy(), nil
 }
 
 func (s *filterSimulator) Close() {
@@ -275,10 +230,32 @@ func (s *filterSimulator) Close() {
 	}
 }
 
-// prepareCycle clones pod with an empty NodeName, runs PreFilter plugins, and informs
-// PreFilterExtensions (such as PodTopologySpread and InterPodAffinity) that pod is
-// being removed from currentNodeName.
-func (s *filterSimulator) prepareCycle(pod *v1.Pod, currentNodeName string) (*v1.Pod, *framework.CycleState, *framework.PreFilterResult, bool) {
+func podsWithout(pods []*v1.Pod, target *v1.Pod) []*v1.Pod {
+	out := make([]*v1.Pod, 0, len(pods))
+	for _, p := range pods {
+		if p == nil {
+			continue
+		}
+		if p.Namespace == target.Namespace && p.Name == target.Name {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// withPodRemovedFromSnapshot temporarily swaps s.sharedSnap to a fresh Snapshot built without pod
+// so NodeInfos, affinity lists, and usedPVCSet (VolumeRestrictions RWOP) all reflect post-eviction state.
+func (s *filterSimulator) withPodRemovedFromSnapshot(pod *v1.Pod, fn func()) {
+	prev := s.sharedSnap.snap
+	s.sharedSnap.snap = schedcache.NewSnapshot(podsWithout(s.scheduledPods, pod), s.nodes)
+	defer func() {
+		s.sharedSnap.snap = prev
+	}()
+	fn()
+}
+
+func (s *filterSimulator) prepareCycle(pod *v1.Pod) (*v1.Pod, *framework.CycleState, *framework.PreFilterResult, bool) {
 	podToSchedule := pod.DeepCopy()
 	podToSchedule.Spec.NodeName = ""
 
@@ -287,68 +264,88 @@ func (s *filterSimulator) prepareCycle(pod *v1.Pod, currentNodeName string) (*v1
 	if !st.IsSuccess() {
 		return nil, nil, nil, false
 	}
-
-	if currentNI, err := s.snap.NodeInfos().Get(currentNodeName); err == nil {
-		if podInfo, err := framework.NewPodInfo(pod); err == nil {
-			_ = s.fwk.RunPreFilterExtensionRemovePod(s.ctx, state, podToSchedule, podInfo, currentNI)
-		}
-	}
-
 	return podToSchedule, state, preRes, true
 }
 
-// feasibleNodes returns the names of all candidate GPU nodes (other than currentNodeName)
-// that pass every configured kube-scheduler Filter plugin for pod.
-func (s *filterSimulator) feasibleNodes(pod *v1.Pod, currentNodeName string, allowedNodes map[string]*gpuNodeState) map[string]bool {
-	podToSchedule, state, preRes, ok := s.prepareCycle(pod, currentNodeName)
-	if !ok {
-		return nil
-	}
+// scoreFeasibleNodes evaluates the full PreFilter -> Filter -> PreScore -> Score pipeline for pod
+// against allowedNodes (including currentNodeName) with pod removed from the scratch snapshot.
+// It returns combined scores for feasible target nodes, the combined score for currentNodeName,
+// and whether currentNodeName itself passed Filter.
+func (s *filterSimulator) scoreFeasibleNodes(
+	pod *v1.Pod,
+	currentNodeName string,
+	allowedNodes map[string]*gpuNodeState,
+) (targetScores map[string]int64, currentScore int64, currentFeasible bool) {
+	s.withPodRemovedFromSnapshot(pod, func() {
+		podToSchedule, state, preRes, ok := s.prepareCycle(pod)
+		if !ok {
+			return
+		}
 
-	feasible := make(map[string]bool, len(allowedNodes))
-	for name := range allowedNodes {
-		if name == currentNodeName {
-			continue
+		names := make([]string, 0, len(allowedNodes))
+		for name := range allowedNodes {
+			names = append(names, name)
 		}
-		if preRes != nil && !preRes.AllNodes() && !preRes.NodeNames.Has(name) {
-			continue
+		sort.Strings(names)
+
+		feasible := make([]*framework.NodeInfo, 0, len(names))
+		hasTarget := false
+		for _, name := range names {
+			if preRes != nil && !preRes.AllNodes() && !preRes.NodeNames.Has(name) {
+				continue
+			}
+			ni, err := s.sharedSnap.NodeInfos().Get(name)
+			if err != nil || ni == nil || ni.Node() == nil {
+				continue
+			}
+			if !s.fwk.RunFilterPlugins(s.ctx, state, podToSchedule, ni).IsSuccess() {
+				continue
+			}
+			feasible = append(feasible, ni)
+			if name == currentNodeName {
+				currentFeasible = true
+			} else {
+				hasTarget = true
+			}
 		}
-		ni, err := s.snap.NodeInfos().Get(name)
-		if err != nil || ni == nil || ni.Node() == nil {
-			continue
+		if !hasTarget {
+			return
 		}
-		if s.fwk.RunFilterPlugins(s.ctx, state, podToSchedule, ni).IsSuccess() {
-			feasible[name] = true
+
+		targetScores = make(map[string]int64, len(feasible))
+		if len(feasible) == 1 {
+			// Matches kube-scheduler's 1-node shortcut when only one feasible target exists.
+			targetScores[feasible[0].Node().Name] = 1
+			return
 		}
-	}
-	return feasible
+
+		if st := s.fwk.RunPreScorePlugins(s.ctx, state, podToSchedule, feasible); !st.IsSuccess() {
+			targetScores = nil
+			return
+		}
+		pluginScores, st := s.fwk.RunScorePlugins(s.ctx, state, podToSchedule, feasible)
+		if !st.IsSuccess() {
+			targetScores = nil
+			return
+		}
+
+		for _, nps := range pluginScores {
+			if nps.Name == currentNodeName {
+				currentScore = nps.TotalScore
+			} else {
+				targetScores[nps.Name] = nps.TotalScore
+			}
+		}
+	})
+	return targetScores, currentScore, currentFeasible
 }
 
-// canFitOnNode re-checks whether pod still passes all Filter plugins on targetNodeName
-// against the current (possibly mutated by earlier reservations) snapshot.
-func (s *filterSimulator) canFitOnNode(pod *v1.Pod, currentNodeName, targetNodeName string) bool {
-	podToSchedule, state, preRes, ok := s.prepareCycle(pod, currentNodeName)
-	if !ok {
-		return false
-	}
-	if preRes != nil && !preRes.AllNodes() && !preRes.NodeNames.Has(targetNodeName) {
-		return false
-	}
-	targetNI, err := s.snap.NodeInfos().Get(targetNodeName)
-	if err != nil || targetNI == nil {
-		return false
-	}
-	return s.fwk.RunFilterPlugins(s.ctx, state, podToSchedule, targetNI).IsSuccess()
-}
-
-// reservePod moves pod virtually from fromNodeName to targetNodeName in the scratch snapshot so
-// subsequent candidates in the same cycle see accurate GPUs, CPU, memory, pod count,
-// hostPorts, topology spread counts, and inter-pod affinity/anti-affinity without phantom duplicates.
-func (s *filterSimulator) reservePod(pod *v1.Pod, fromNodeName, targetNodeName string) {
+// reservePod moves pod virtually from its current node to targetNodeName in the scratch snapshot
+// so subsequent candidates in the same cycle see accurate resources, affinity, spread, and PVCs.
+func (s *filterSimulator) reservePod(pod *v1.Pod, targetNodeName string) {
 	reserved := pod.DeepCopy()
 	reserved.Spec.NodeName = targetNodeName
 
-	// Replace the existing entry in s.scheduledPods rather than appending a duplicate.
 	replaced := false
 	for i, existing := range s.scheduledPods {
 		if existing != nil && existing.Namespace == pod.Namespace && existing.Name == pod.Name {
@@ -360,26 +357,5 @@ func (s *filterSimulator) reservePod(pod *v1.Pod, fromNodeName, targetNodeName s
 	if !replaced {
 		s.scheduledPods = append(s.scheduledPods, reserved)
 	}
-
-	// If the reserved pod carries PodAffinity/PodAntiAffinity, rebuild the Snapshot so
-	// Snapshot.HavePodsWithRequiredAntiAffinityList() stays accurate even for initially empty nodes.
-	if reserved.Spec.Affinity != nil &&
-		(reserved.Spec.Affinity.PodAffinity != nil || reserved.Spec.Affinity.PodAntiAffinity != nil) {
-		_ = s.rebuild()
-		return
-	}
-
-	if fromNI, err := s.snap.NodeInfos().Get(fromNodeName); err == nil && fromNI != nil {
-		if err := fromNI.RemovePod(klog.Background(), pod); err != nil {
-			// Fall back to full snapshot rebuild if pod lacked a UID in a synthetic test.
-			_ = s.rebuild()
-			return
-		}
-	}
-
-	targetNI, err := s.snap.NodeInfos().Get(targetNodeName)
-	if err != nil || targetNI == nil {
-		return
-	}
-	targetNI.AddPod(reserved)
+	s.sharedSnap.snap = schedcache.NewSnapshot(s.scheduledPods, s.nodes)
 }

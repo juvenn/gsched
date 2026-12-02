@@ -19,37 +19,9 @@ import (
 	"gsched/internal/scheduler"
 )
 
-type testSimulatorAdapter struct {
-	sim *scheduler.Simulator
-}
-
-func (a *testSimulatorAdapter) Evaluate(ctx context.Context, pod *v1.Pod, currentNode string, allowedNodes []string) (PlacementEvaluation, error) {
-	res, err := a.sim.Evaluate(ctx, pod, currentNode, allowedNodes)
-	if err != nil {
-		return PlacementEvaluation{}, err
-	}
-	return PlacementEvaluation{
-		TargetScores:    res.TargetScores,
-		CurrentScore:    res.CurrentScore,
-		CurrentFeasible: res.CurrentFeasible,
-	}, nil
-}
-
-func (a *testSimulatorAdapter) Reserve(pod *v1.Pod, targetNode string) {
-	a.sim.Reserve(pod, targetNode)
-}
-
-func (a *testSimulatorAdapter) Close() {
-	a.sim.Close()
-}
-
 func testEvaluatorFactory(profile *schedconfig.KubeSchedulerProfile) EvaluatorFactory {
 	return func(snap kube.ClusterSnapshot) (PlacementEvaluator, error) {
-		sim, err := scheduler.NewSimulator(snap, profile)
-		if err != nil {
-			return nil, err
-		}
-		return &testSimulatorAdapter{sim: sim}, nil
+		return scheduler.NewSimulator(snap, profile)
 	}
 }
 

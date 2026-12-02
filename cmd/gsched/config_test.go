@@ -3,11 +3,13 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config/scheme"
 
+	"gsched/internal/rebalance"
 	"gsched/internal/scheduler"
 )
 
@@ -47,16 +49,67 @@ func TestSchedulerConfigYAML(t *testing.T) {
 		t.Fatalf("expected %s enabled in Score with weight 10, got %+v", scheduler.Name, p.Score.Enabled)
 	}
 
-	loaded, err := loadSchedulerProfileFromArgs([]string{"--config=" + cfgPath}, "gsched")
+	loaded, err := scheduler.LoadProfile(cfgPath, "gsched")
 	if err != nil {
-		t.Fatalf("loadSchedulerProfileFromArgs() error: %v", err)
+		t.Fatalf("scheduler.LoadProfile() error: %v", err)
 	}
 	if loaded == nil || loaded.SchedulerName != "gsched" {
 		t.Fatalf("expected loaded profile gsched, got %+v", loaded)
 	}
 
-	// Repeated --config flags must use the last value before "--", matching pflag semantics.
-	if got := extractConfigFlag([]string{"--config=first.yaml", "--config", "second.yaml", "--", "--config=ignored.yaml"}); got != "second.yaml" {
-		t.Fatalf("expected last --config flag before -- (second.yaml), got %q", got)
+	// Unknown profile names must fail startup rather than silently falling back to Profiles[0].
+	if _, err := scheduler.LoadProfile(cfgPath, "nonexistent-scheduler"); err == nil || !strings.Contains(err.Error(), "nonexistent-scheduler") {
+		t.Fatalf("expected error for unknown scheduler profile, got %v", err)
 	}
+
+	// Verify cobra/pflag parses --config directly on the root scheduler command.
+	cmd := newRootCommand(func(string) (string, bool) { return "", false })
+	if err := cmd.ParseFlags([]string{"--config=first.yaml", "--config", "second.yaml", "--", "--config=ignored.yaml"}); err != nil {
+		t.Fatalf("ParseFlags() error: %v", err)
+	}
+	got, err := cmd.Flags().GetString("config")
+	if err != nil || got != "second.yaml" {
+		t.Fatalf("expected parsed --config=second.yaml, got %q (err=%v)", got, err)
+	}
+}
+
+func TestLoadAppConfig(t *testing.T) {
+	cfgPath := filepath.Join("..", "..", "config", "scheduler-config.yaml")
+
+	envFrom := func(m map[string]string) func(string) (string, bool) {
+		return func(k string) (string, bool) {
+			v, ok := m[k]
+			return v, ok
+		}
+	}
+
+	t.Run("loads profile with rebalancer disabled by default", func(t *testing.T) {
+		cfg, err := loadAppConfig(cfgPath, envFrom(nil))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.Rebalance.Enabled || cfg.SchedulerProfile == nil || cfg.SchedulerProfile.SchedulerName != "gsched" {
+			t.Fatalf("unexpected appConfig: %+v", cfg)
+		}
+	})
+
+	t.Run("loads profile with rebalancer enabled via env", func(t *testing.T) {
+		cfg, err := loadAppConfig(cfgPath, envFrom(map[string]string{
+			rebalance.EnvRebalanceEnabled: "true",
+		}))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !cfg.Rebalance.Enabled || cfg.SchedulerProfile == nil || cfg.SchedulerProfile.SchedulerName != "gsched" {
+			t.Fatalf("unexpected appConfig: %+v", cfg)
+		}
+	})
+
+	t.Run("fails on unknown scheduler profile in config file", func(t *testing.T) {
+		if _, err := loadAppConfig(cfgPath, envFrom(map[string]string{
+			rebalance.EnvSchedulerName: "other-scheduler",
+		})); err == nil {
+			t.Fatalf("expected error when scheduler profile does not exist in config")
+		}
+	})
 }

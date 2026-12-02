@@ -274,17 +274,17 @@ func bestTargetForPod(
 	eval PlacementEvaluator,
 	cfg Config,
 ) (EvictionCandidate, bool) {
-	evaluation, err := eval.Evaluate(ctx, pod, currentNode.node.Name, allowedNodes)
+	targetScores, currentScore, currentFeasible, err := eval.Evaluate(ctx, pod, currentNode.node.Name, allowedNodes)
 	if err != nil {
 		klog.ErrorS(err, "Placement evaluation failed for rebalance candidate", "pod", kube.PodKey(pod))
 		return EvictionCandidate{}, false
 	}
-	if len(evaluation.TargetScores) == 0 {
+	if len(targetScores) == 0 {
 		return EvictionCandidate{}, false
 	}
 
-	eligibleTargets := make([]*gpuNodeState, 0, len(evaluation.TargetScores))
-	for name := range evaluation.TargetScores {
+	eligibleTargets := make([]*gpuNodeState, 0, len(targetScores))
+	for name := range targetScores {
 		if candidate, ok := gpuNodes[name]; ok {
 			eligibleTargets = append(eligibleTargets, candidate)
 		}
@@ -295,7 +295,7 @@ func bestTargetForPod(
 
 	// Find the highest-scoring eligible target under the full configured kube-scheduler Score pipeline.
 	sort.Slice(eligibleTargets, func(i, j int) bool {
-		si, sj := evaluation.TargetScores[eligibleTargets[i].node.Name], evaluation.TargetScores[eligibleTargets[j].node.Name]
+		si, sj := targetScores[eligibleTargets[i].node.Name], targetScores[eligibleTargets[j].node.Name]
 		if si != sj {
 			return si > sj
 		}
@@ -303,7 +303,7 @@ func bestTargetForPod(
 	})
 
 	winner := eligibleTargets[0]
-	if evaluation.CurrentFeasible && evaluation.TargetScores[winner.node.Name] <= evaluation.CurrentScore {
+	if currentFeasible && targetScores[winner.node.Name] <= currentScore {
 		// Prevent ping-pong: only evict if the full scoring pipeline strictly prefers the target node.
 		return EvictionCandidate{}, false
 	}

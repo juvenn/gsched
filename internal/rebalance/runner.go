@@ -16,7 +16,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
-	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	restclient "k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
@@ -24,8 +23,6 @@ import (
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/klog/v2"
-
-	"gsched/internal/kube"
 )
 
 const (
@@ -33,12 +30,13 @@ const (
 	stateKeyLastRebalanced = "lastRebalanced"
 )
 
-// startOnce guards against spawning duplicate rebalancer goroutines in a single process
-// when kube-scheduler instantiates GPUScheduler across multiple scheduling profiles.
-var (
-	startOnce       sync.Once
-	startRunnerFunc = startRunner
-)
+// RunnerDeps holds the runtime dependencies required to construct a Runner.
+type RunnerDeps struct {
+	Client      kubernetes.Interface
+	LeaseClient kubernetes.Interface
+	Observer    SnapshotProvider
+	Recorder    events.EventRecorder
+}
 
 // Runner executes periodic GPU rebalancing cycles using shared cluster observations
 // and the policy/v1 Eviction API.
@@ -54,100 +52,54 @@ type Runner struct {
 	lastRebalanced time.Time
 }
 
-// StartFromEnv loads GSCHED_* configuration and, if enabled, starts the background rebalancer
-// sharing kube-scheduler's InformerFactory, ClientSet, and EventRecorder.
-// When leader election is enabled and kubeConfig is non-nil, a dedicated low-QPS client with a
-// bounded request timeout is created lazily once to isolate Lease renewals from scheduler traffic.
-func StartFromEnv(
-	ctx context.Context,
-	client kubernetes.Interface,
-	kubeConfig *restclient.Config,
-	informerFactory informers.SharedInformerFactory,
-	recorder events.EventRecorder,
-	evaluatorFactory EvaluatorFactory,
-) error {
-	cfg, err := LoadConfigFromEnv()
+// NewLeaseClient builds a dedicated low-QPS client with a bounded request timeout
+// to isolate leader-election Lease renewals from scheduler/controller traffic.
+func NewLeaseClient(kubeConfig *restclient.Config, renewDeadline time.Duration) (kubernetes.Interface, error) {
+	if kubeConfig == nil {
+		return nil, fmt.Errorf("kubeConfig must be non-nil to build leader-election client")
+	}
+	lcCfg := restclient.AddUserAgent(restclient.CopyConfig(kubeConfig), "gsched-rebalancer-leader-election")
+	lcCfg.QPS = 5
+	lcCfg.Burst = 10
+	if renewDeadline > 0 {
+		lcCfg.Timeout = renewDeadline / 2
+	}
+	client, err := kubernetes.NewForConfig(lcCfg)
 	if err != nil {
-		return fmt.Errorf("loading rebalancer config: %w", err)
+		return nil, fmt.Errorf("creating rebalancer leader-election client: %w", err)
 	}
-	if !cfg.Enabled {
-		klog.V(2).InfoS("GPU rebalancer disabled (set GSCHED_REBALANCE_ENABLED=true to enable)")
-		return nil
-	}
-	if client == nil || informerFactory == nil {
-		return fmt.Errorf("rebalancer requires non-nil client and informerFactory")
-	}
-	cfg.EvaluatorFactory = evaluatorFactory
-
-	var startErr error
-	started := false
-	startOnce.Do(func() {
-		started = true
-		leaseClient := client
-		if cfg.LeaderElect && kubeConfig != nil {
-			lcCfg := restclient.AddUserAgent(restclient.CopyConfig(kubeConfig), "gsched-rebalancer-leader-election")
-			lcCfg.QPS = 5
-			lcCfg.Burst = 10
-			lcCfg.Timeout = cfg.RenewDeadline / 2
-			dedicated, err := kubernetes.NewForConfig(lcCfg)
-			if err != nil {
-				startErr = fmt.Errorf("creating rebalancer leader-election client: %w", err)
-				return
-			}
-			leaseClient = dedicated
-		}
-		startRunnerFunc(ctx, cfg, client, leaseClient, informerFactory, recorder)
-	})
-	if startErr != nil {
-		return startErr
-	}
-	if !started {
-		klog.V(2).InfoS("Embedded GPU rebalancer already started in this process; skipping duplicate initialization")
-	}
-	return nil
+	return client, nil
 }
 
-func startRunner(
-	ctx context.Context,
-	cfg Config,
-	client kubernetes.Interface,
-	leaseClient kubernetes.Interface,
-	informerFactory informers.SharedInformerFactory,
-	recorder events.EventRecorder,
-) *Runner {
-	// Register informers before kube-scheduler starts the shared factory.
-	observer := kube.NewClusterObserver(informerFactory)
+// NewRunner validates cfg and deps and constructs a Runner without starting background goroutines.
+// The caller owns starting and canceling Run(ctx).
+func NewRunner(cfg Config, deps RunnerDeps) (*Runner, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid rebalancer config: %w", err)
+	}
+	if deps.Client == nil {
+		return nil, fmt.Errorf("rebalancer requires a non-nil Kubernetes client")
+	}
+	if deps.Observer == nil {
+		return nil, fmt.Errorf("rebalancer requires a non-nil cluster snapshot observer")
+	}
 
+	leaseClient := deps.LeaseClient
+	if leaseClient == nil {
+		leaseClient = deps.Client
+	}
 	if cfg.LeaderElect {
 		cfg.LeaderIdentity = uniqueLeaderIdentity(cfg.LeaderIdentity)
 	}
 
-	runner := &Runner{
+	return &Runner{
 		cfg:         cfg,
-		client:      client,
+		client:      deps.Client,
 		leaseClient: leaseClient,
-		observer:    observer,
-		recorder:    recorder,
+		observer:    deps.Observer,
+		recorder:    deps.Recorder,
 		now:         time.Now,
-	}
-
-	klog.InfoS("Starting embedded GPU rebalancer",
-		"interval", cfg.Interval,
-		"minSavingsPercent", cfg.MinSavingsPercent,
-		"minPodAge", cfg.MinPodAge,
-		"maxEvictionsPercent", cfg.MaxEvictionsPercent,
-		"cooldown", cfg.Cooldown,
-		"pendingGracePeriod", cfg.PendingGracePeriod,
-		"defragmentSingleGPU", cfg.DefragmentSingleGPU,
-		"dryRun", cfg.DryRun,
-		"leaderElect", cfg.LeaderElect,
-		"leaseNamespace", cfg.LeaseNamespace,
-		"leaseName", cfg.LeaseName,
-		"identity", cfg.LeaderIdentity,
-	)
-
-	go runner.Run(ctx)
-	return runner
+	}, nil
 }
 
 // uniqueLeaderIdentity builds a per-process unique Lease holder identity (<base>_<uuid>)
@@ -167,6 +119,21 @@ func uniqueLeaderIdentity(base string) string {
 // Run blocks until ctx is canceled, executing RunOnce on a jittered periodic interval.
 // When LeaderElect is enabled, only the holder of the coordination.k8s.io/v1 Lease runs the loop.
 func (r *Runner) Run(ctx context.Context) {
+	klog.InfoS("Starting GPU rebalancer",
+		"interval", r.cfg.Interval,
+		"minSavingsPercent", r.cfg.MinSavingsPercent,
+		"minPodAge", r.cfg.MinPodAge,
+		"maxEvictionsPercent", r.cfg.MaxEvictionsPercent,
+		"cooldown", r.cfg.Cooldown,
+		"pendingGracePeriod", r.cfg.PendingGracePeriod,
+		"defragmentSingleGPU", r.cfg.DefragmentSingleGPU,
+		"dryRun", r.cfg.DryRun,
+		"leaderElect", r.cfg.LeaderElect,
+		"leaseNamespace", r.cfg.LeaseNamespace,
+		"leaseName", r.cfg.LeaseName,
+		"identity", r.cfg.LeaderIdentity,
+	)
+
 	if r.observer != nil {
 		if synced := r.observer.Synced(); len(synced) > 0 {
 			if !cache.WaitForCacheSync(ctx.Done(), synced...) {

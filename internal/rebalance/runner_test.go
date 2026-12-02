@@ -3,7 +3,6 @@ package rebalance
 import (
 	"context"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,7 +14,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/informers"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
@@ -316,39 +314,56 @@ func TestUniqueLeaderIdentity(t *testing.T) {
 	}
 }
 
-func TestStartFromEnvSingleton(t *testing.T) {
-	t.Setenv(EnvRebalanceEnabled, "true")
+func TestNewRunnerValidation(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	client := fake.NewSimpleClientset()
+	obs := staticSnapshotProvider{}
 
-	origStart := startRunnerFunc
-	startOnce = sync.Once{}
-	t.Cleanup(func() {
-		startRunnerFunc = origStart
-		startOnce = sync.Once{}
-	})
+	if _, err := NewRunner(cfg, RunnerDeps{Observer: obs}); err == nil {
+		t.Fatalf("expected error when Client is nil")
+	}
+	if _, err := NewRunner(cfg, RunnerDeps{Client: client}); err == nil {
+		t.Fatalf("expected error when Observer is nil")
+	}
+
+	r, err := NewRunner(cfg, RunnerDeps{Client: client, Observer: obs})
+	if err != nil {
+		t.Fatalf("NewRunner() unexpected error: %v", err)
+	}
+	if r.cfg.LeaderIdentity == "" {
+		t.Fatalf("expected NewRunner to populate unique LeaderIdentity when LeaderElect is true")
+	}
+}
+
+func TestLauncherStartsOncePerInstance(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.LeaderElect = false
 
 	var calls atomic.Int32
-	startRunnerFunc = func(
-		_ context.Context,
-		_ Config,
-		_ kubernetes.Interface,
-		_ kubernetes.Interface,
-		_ informers.SharedInformerFactory,
-		_ events.EventRecorder,
-	) *Runner {
+	launcher := NewLauncher()
+	launcher.runFunc = func(_ context.Context, _ *Runner) {
 		calls.Add(1)
-		return nil
 	}
+	launcher.Configure(cfg)
 
 	client := fake.NewSimpleClientset()
-	factory := informers.NewSharedInformerFactory(client, 0)
+	deps := RuntimeDeps{
+		Client:          client,
+		InformerFactory: informers.NewSharedInformerFactory(client, 0),
+		Recorder:        events.NewFakeRecorder(1),
+	}
 
 	for i := 0; i < 3; i++ {
-		if err := StartFromEnv(context.Background(), client, nil, factory, nil, nil); err != nil {
-			t.Fatalf("StartFromEnv() call %d error: %v", i+1, err)
+		if err := launcher.Start(context.Background(), deps); err != nil {
+			t.Fatalf("Start() call %d error: %v", i+1, err)
 		}
 	}
+	launcher.Wait()
+
 	if got := calls.Load(); got != 1 {
-		t.Fatalf("expected StartFromEnv to spawn rebalancer once across multiple profile calls, got %d", got)
+		t.Fatalf("expected Launcher to start once per instance, got %d", got)
 	}
 }
 

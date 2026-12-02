@@ -12,7 +12,6 @@ import (
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
-	"k8s.io/kubernetes/pkg/scheduler/apis/config/scheme"
 	schedcache "k8s.io/kubernetes/pkg/scheduler/backend/cache"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins"
@@ -22,35 +21,7 @@ import (
 	"gsched/internal/kube"
 )
 
-const defaultSchedulerConfigYAML = `apiVersion: kubescheduler.config.k8s.io/v1
-kind: KubeSchedulerConfiguration
-profiles:
-  - schedulerName: gsched
-    plugins:
-      preFilter:
-        enabled:
-          - name: GPUScheduler
-      filter:
-        enabled:
-          - name: GPUScheduler
-      preScore:
-        enabled:
-          - name: GPUScheduler
-      score:
-        enabled:
-          - name: GPUScheduler
-            weight: 10
-`
-
 var registerMetricsOnce sync.Once
-
-// SimulationResult holds predicted placement scores for a pod if evicted and rescheduled.
-// Scores are point-in-time predictions, not reservations.
-type SimulationResult struct {
-	TargetScores    map[string]int64
-	CurrentScore    int64
-	CurrentFeasible bool
-}
 
 // swappableSnapshot implements framework.SharedLister backed by a replaceable *schedcache.Snapshot.
 type swappableSnapshot struct {
@@ -210,15 +181,7 @@ func buildSimulationProfile(custom *config.KubeSchedulerProfile) (*config.KubeSc
 	if custom != nil {
 		return custom.DeepCopy(), nil
 	}
-	obj, _, err := scheme.Codecs.UniversalDecoder().Decode([]byte(defaultSchedulerConfigYAML), nil, nil)
-	if err != nil {
-		return nil, fmt.Errorf("decoding default simulation scheduler profile: %w", err)
-	}
-	cfg, ok := obj.(*config.KubeSchedulerConfiguration)
-	if !ok || len(cfg.Profiles) == 0 {
-		return nil, fmt.Errorf("unexpected decoded simulation scheduler config type %T", obj)
-	}
-	return cfg.Profiles[0].DeepCopy(), nil
+	return DefaultProfile()
 }
 
 // Close releases background informer goroutines held by the simulator.
@@ -253,12 +216,10 @@ func (s *Simulator) withPodRemovedFromSnapshot(pod *v1.Pod, fn func()) {
 
 // Evaluate runs the full PreFilter -> Filter -> PreScore -> Score pipeline for pod against
 // allowedNodes with pod removed from the point-in-time snapshot.
-func (s *Simulator) Evaluate(ctx context.Context, pod *v1.Pod, currentNode string, allowedNodes []string) (SimulationResult, error) {
+func (s *Simulator) Evaluate(ctx context.Context, pod *v1.Pod, currentNode string, allowedNodes []string) (targetScores map[string]int64, currentScore int64, currentFeasible bool, evalErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var result SimulationResult
-	var evalErr error
 
 	s.withPodRemovedFromSnapshot(pod, func() {
 		if err := ctx.Err(); err != nil {
@@ -301,7 +262,7 @@ func (s *Simulator) Evaluate(ctx context.Context, pod *v1.Pod, currentNode strin
 			}
 			feasible = append(feasible, ni)
 			if name == currentNode {
-				result.CurrentFeasible = true
+				currentFeasible = true
 			} else {
 				hasTarget = true
 			}
@@ -310,34 +271,34 @@ func (s *Simulator) Evaluate(ctx context.Context, pod *v1.Pod, currentNode strin
 			return
 		}
 
-		result.TargetScores = make(map[string]int64, len(feasible))
+		targetScores = make(map[string]int64, len(feasible))
 		if len(feasible) == 1 {
 			// Matches kube-scheduler's 1-node shortcut when only one feasible target exists.
-			result.TargetScores[feasible[0].Node().Name] = 1
+			targetScores[feasible[0].Node().Name] = 1
 			return
 		}
 
 		if st := s.fwk.RunPreScorePlugins(ctx, state, podToSchedule, feasible); !st.IsSuccess() {
-			result.TargetScores = nil
+			targetScores = nil
 			evalErr = fmt.Errorf("running PreScore plugins: %w", st.AsError())
 			return
 		}
 		pluginScores, st := s.fwk.RunScorePlugins(ctx, state, podToSchedule, feasible)
 		if !st.IsSuccess() {
-			result.TargetScores = nil
+			targetScores = nil
 			evalErr = fmt.Errorf("running Score plugins: %w", st.AsError())
 			return
 		}
 
 		for _, nps := range pluginScores {
 			if nps.Name == currentNode {
-				result.CurrentScore = nps.TotalScore
+				currentScore = nps.TotalScore
 			} else {
-				result.TargetScores[nps.Name] = nps.TotalScore
+				targetScores[nps.Name] = nps.TotalScore
 			}
 		}
 	})
-	return result, evalErr
+	return targetScores, currentScore, currentFeasible, evalErr
 }
 
 // Reserve virtually moves pod from its current node to targetNode in the scratch snapshot.

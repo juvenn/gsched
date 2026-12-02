@@ -9,17 +9,10 @@ import (
 	"gsched/internal/kube"
 )
 
-// PlacementEvaluation holds predicted placement scores for a pod if evicted and rescheduled.
-// Scores are point-in-time predictions, not reservations.
-type PlacementEvaluation struct {
-	TargetScores    map[string]int64
-	CurrentScore    int64
-	CurrentFeasible bool
-}
-
 // PlacementEvaluator assesses where a running pod can feasibly reschedule and how candidate nodes rank.
+// Returned scores are point-in-time predictions, not reservations.
 type PlacementEvaluator interface {
-	Evaluate(ctx context.Context, pod *v1.Pod, currentNode string, allowedNodes []string) (PlacementEvaluation, error)
+	Evaluate(ctx context.Context, pod *v1.Pod, currentNode string, allowedNodes []string) (targetScores map[string]int64, currentScore int64, currentFeasible bool, err error)
 	Reserve(pod *v1.Pod, targetNode string)
 	Close()
 }

@@ -1,4 +1,4 @@
-package api
+package kube
 
 import (
 	"strings"
@@ -7,6 +7,8 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"gsched/internal/policy"
 )
 
 func gpuContainer(name string, limit, req string) v1.Container {
@@ -129,9 +131,9 @@ func TestParsePodGPURequirements(t *testing.T) {
 		if got.RequestedGPUs != 1 ||
 			got.MinVRAMGB != 0 ||
 			len(got.AllowedModels) != 0 ||
-			got.MinTopology != TopologyAny ||
-			got.SpotPolicy != SpotPolicyForbidden ||
-			got.CostProfile != CostProfileBalanced {
+			got.MinTopology != policy.TopologyAny ||
+			got.SpotPolicy != policy.SpotPolicyForbidden ||
+			got.CostProfile != policy.CostProfileBalanced {
 			t.Fatalf("unexpected defaults: %+v", got)
 		}
 		if !got.AllowsModel("L4") || !got.AllowsModel("H100") {
@@ -158,8 +160,8 @@ func TestParsePodGPURequirements(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if got.RequestedGPUs != 2 || got.MinVRAMGB != 24 || got.MinTopology != TopologyNVLink ||
-			got.SpotPolicy != SpotPolicyPreferred || got.CostProfile != CostProfileCheapest {
+		if got.RequestedGPUs != 2 || got.MinVRAMGB != 24 || got.MinTopology != policy.TopologyNVLink ||
+			got.SpotPolicy != policy.SpotPolicyPreferred || got.CostProfile != policy.CostProfileCheapest {
 			t.Fatalf("unexpected parsed requirements: %+v", got)
 		}
 		if !got.AllowsModel("L4") || !got.AllowsModel("a10g") || !got.AllowsModel("A100") {
@@ -246,8 +248,8 @@ func TestParseNodeGPUInfo(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if info.Model != "L4" || info.VRAMGB != 24 || info.Interconnect != TopologyPCIe ||
-			info.PricingTier != PricingTierSpot || info.CostPerGPUHour != 0.28 {
+		if info.Model != "L4" || info.VRAMGB != 24 || info.Interconnect != policy.TopologyPCIe ||
+			info.PricingTier != policy.PricingTierSpot || info.CostPerGPUHour != 0.28 {
 			t.Fatalf("unexpected node info: %+v", info)
 		}
 	})

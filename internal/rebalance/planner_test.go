@@ -1,6 +1,7 @@
-package rebalancer
+package rebalance
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -14,21 +15,56 @@ import (
 	schedconfig "k8s.io/kubernetes/pkg/scheduler/apis/config"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config/scheme"
 
-	"gsched/pkg/api"
+	"gsched/internal/kube"
+	"gsched/internal/scheduler"
 )
+
+type testSimulatorAdapter struct {
+	sim *scheduler.Simulator
+}
+
+func (a *testSimulatorAdapter) Evaluate(ctx context.Context, pod *v1.Pod, currentNode string, allowedNodes []string) (PlacementEvaluation, error) {
+	res, err := a.sim.Evaluate(ctx, pod, currentNode, allowedNodes)
+	if err != nil {
+		return PlacementEvaluation{}, err
+	}
+	return PlacementEvaluation{
+		TargetScores:    res.TargetScores,
+		CurrentScore:    res.CurrentScore,
+		CurrentFeasible: res.CurrentFeasible,
+	}, nil
+}
+
+func (a *testSimulatorAdapter) Reserve(pod *v1.Pod, targetNode string) {
+	a.sim.Reserve(pod, targetNode)
+}
+
+func (a *testSimulatorAdapter) Close() {
+	a.sim.Close()
+}
+
+func testEvaluatorFactory(profile *schedconfig.KubeSchedulerProfile) EvaluatorFactory {
+	return func(snap kube.ClusterSnapshot) (PlacementEvaluator, error) {
+		sim, err := scheduler.NewSimulator(snap, profile)
+		if err != nil {
+			return nil, err
+		}
+		return &testSimulatorAdapter{sim: sim}, nil
+	}
+}
 
 func testNode(name, model string, vram int, interconnect, tier, cost string, gpus int64) *v1.Node {
 	return &v1.Node{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name,
 			Labels: map[string]string{
-				api.LabelGPUModel:     model,
-				api.LabelGPUVRAMGB:    fmt.Sprintf("%d", vram),
-				api.LabelInterconnect: interconnect,
-				api.LabelPricingTier:  tier,
+				kube.LabelGPUModel:     model,
+				kube.LabelGPUVRAMGB:    fmt.Sprintf("%d", vram),
+				kube.LabelInterconnect: interconnect,
+				kube.LabelPricingTier:  tier,
 			},
 			Annotations: map[string]string{
-				api.AnnotationCostPerGPUHour: cost,
+				kube.AnnotationCostPerGPUHour: cost,
 			},
 		},
 		Status: v1.NodeStatus{
@@ -36,7 +72,7 @@ func testNode(name, model string, vram int, interconnect, tier, cost string, gpu
 				v1.ResourceCPU:        resource.MustParse("32"),
 				v1.ResourceMemory:     resource.MustParse("128Gi"),
 				v1.ResourcePods:       resource.MustParse("110"),
-				api.ResourceNvidiaGPU: *resource.NewQuantity(gpus, resource.DecimalSI),
+				kube.ResourceNvidiaGPU: *resource.NewQuantity(gpus, resource.DecimalSI),
 			},
 			Conditions: []v1.NodeCondition{
 				{Type: v1.NodeReady, Status: v1.ConditionTrue},
@@ -71,8 +107,8 @@ func testPod(name, nodeName, rsName string, gpus int64, age time.Duration, now t
 				{
 					Name: "vllm",
 					Resources: v1.ResourceRequirements{
-						Limits:   v1.ResourceList{api.ResourceNvidiaGPU: q},
-						Requests: v1.ResourceList{api.ResourceNvidiaGPU: q},
+						Limits:   v1.ResourceList{kube.ResourceNvidiaGPU: q},
+						Requests: v1.ResourceList{kube.ResourceNvidiaGPU: q},
 					},
 				},
 			},
@@ -97,11 +133,12 @@ func TestPlan(t *testing.T) {
 	now := time.Date(2026, 11, 25, 17, 0, 0, 0, time.UTC)
 	baseCfg := DefaultConfig()
 	baseCfg.Enabled = true
+	baseCfg.EvaluatorFactory = testEvaluatorFactory(nil)
 
 	spotPrefs := map[string]string{
-		api.AnnotationMinVRAMGB:   "24",
-		api.AnnotationSpotPolicy:  "preferred",
-		api.AnnotationCostProfile: "cheapest",
+		kube.AnnotationMinVRAMGB:   "24",
+		kube.AnnotationSpotPolicy:  "preferred",
+		kube.AnnotationCostProfile: "cheapest",
 	}
 
 	t.Run("spillover pod on L4 on-demand moves to newly available L4 spot", func(t *testing.T) {
@@ -116,7 +153,7 @@ func TestPlan(t *testing.T) {
 			},
 		}
 
-		plan := Plan(now, baseCfg, snap)
+		plan := Plan(context.Background(), now, baseCfg, snap)
 		if len(plan) != 1 {
 			t.Fatalf("expected 1 eviction candidate, got %d: %+v", len(plan), plan)
 		}
@@ -136,7 +173,7 @@ func TestPlan(t *testing.T) {
 				testPod("solo-1", "gpu-l4-od-1", "solo-rs", 1, 10*time.Minute, now, spotPrefs),
 			},
 		}
-		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
+		if plan := Plan(context.Background(), now, baseCfg, snap); len(plan) != 0 {
 			t.Fatalf("expected 0 evictions for single-replica ReplicaSet, got %+v", plan)
 		}
 	})
@@ -152,7 +189,7 @@ func TestPlan(t *testing.T) {
 				testPod("p1", "gpu-l4-a", "rs-1", 1, 10*time.Minute, now, spotPrefs),
 			},
 		}
-		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
+		if plan := Plan(context.Background(), now, baseCfg, snap); len(plan) != 0 {
 			t.Fatalf("expected 0 evictions for 10%% savings, got %+v", plan)
 		}
 	})
@@ -173,7 +210,7 @@ func TestPlan(t *testing.T) {
 				pendingPod,
 			},
 		}
-		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
+		if plan := Plan(context.Background(), now, baseCfg, snap); len(plan) != 0 {
 			t.Fatalf("expected 0 evictions while Pending GPU pod exists, got %+v", plan)
 		}
 	})
@@ -189,15 +226,15 @@ func TestPlan(t *testing.T) {
 				testPod("p1", "gpu-l4-od-1", "rs-1", 1, 10*time.Minute, now, spotPrefs),
 			},
 		}
-		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
+		if plan := Plan(context.Background(), now, baseCfg, snap); len(plan) != 0 {
 			t.Fatalf("expected 0 evictions for non-ready ReplicaSet, got %+v", plan)
 		}
 	})
 
 	t.Run("skips standalone pod, young pod, and opted-out pod", func(t *testing.T) {
 		optOut := map[string]string{
-			api.AnnotationSpotPolicy: "preferred",
-			api.AnnotationRebalance:  "false",
+			kube.AnnotationSpotPolicy: "preferred",
+			kube.AnnotationRebalance:  "false",
 		}
 		snap := ClusterSnapshot{
 			Nodes: []*v1.Node{
@@ -214,7 +251,7 @@ func TestPlan(t *testing.T) {
 				testPod("optout", "gpu-l4-od-1", "rs-optout", 1, 10*time.Minute, now, optOut),
 			},
 		}
-		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
+		if plan := Plan(context.Background(), now, baseCfg, snap); len(plan) != 0 {
 			t.Fatalf("expected 0 evictions when all pods blocked by guardrails, got %+v", plan)
 		}
 	})
@@ -240,7 +277,7 @@ func TestPlan(t *testing.T) {
 			},
 		}
 
-		plan := Plan(now, cfg, snap)
+		plan := Plan(context.Background(), now, cfg, snap)
 		if len(plan) != 1 || plan[0].WorkloadKey != "deploy/default/llama-prod" {
 			t.Fatalf("expected at most 1 eviction for Deployment llama-prod across both ReplicaSets, got %+v", plan)
 		}
@@ -248,9 +285,9 @@ func TestPlan(t *testing.T) {
 
 	t.Run("defragments 1-GPU pod stranded on H100 nvswitch onto pcie node", func(t *testing.T) {
 		odPrefs := map[string]string{
-			api.AnnotationMinVRAMGB:   "24",
-			api.AnnotationSpotPolicy:  "forbidden",
-			api.AnnotationCostProfile: "balanced",
+			kube.AnnotationMinVRAMGB:   "24",
+			kube.AnnotationSpotPolicy:  "forbidden",
+			kube.AnnotationCostProfile: "balanced",
 		}
 		snap := ClusterSnapshot{
 			Nodes: []*v1.Node{
@@ -263,7 +300,7 @@ func TestPlan(t *testing.T) {
 				testPod("small-1gpu", "gpu-h100-od-1", "rs-small", 1, 10*time.Minute, now, odPrefs),
 			},
 		}
-		plan := Plan(now, baseCfg, snap)
+		plan := Plan(context.Background(), now, baseCfg, snap)
 		if len(plan) != 1 || plan[0].Reason != ReasonDefragmentation || plan[0].ToNode != "gpu-l4-od-1" {
 			t.Fatalf("expected defragmentation eviction to gpu-l4-od-1, got %+v", plan)
 		}
@@ -294,7 +331,7 @@ func TestPlan(t *testing.T) {
 			}
 		}
 
-		plan := Plan(now, baseCfg, ClusterSnapshot{Nodes: nodes, Pods: pods, ReplicaSets: rsets})
+		plan := Plan(context.Background(), now, baseCfg, ClusterSnapshot{Nodes: nodes, Pods: pods, ReplicaSets: rsets})
 		if len(plan) != 2 {
 			t.Fatalf("expected 2 evictions (limited by 2 free GPUs on target node), got %d: %+v", len(plan), plan)
 		}
@@ -314,12 +351,12 @@ func TestPlan(t *testing.T) {
 			Pods:        []*v1.Pod{pod},
 		}
 
-		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
+		if plan := Plan(context.Background(), now, baseCfg, snap); len(plan) != 0 {
 			t.Fatalf("expected 0 evictions for untolerated tainted node, got %+v", plan)
 		}
 
 		pod.Spec.Tolerations = []v1.Toleration{{Key: "dedicated", Operator: v1.TolerationOpEqual, Value: "batch", Effect: v1.TaintEffectNoSchedule}}
-		if plan := Plan(now, baseCfg, snap); len(plan) != 1 || plan[0].ToNode != "gpu-l4-spot-tainted" {
+		if plan := Plan(context.Background(), now, baseCfg, snap); len(plan) != 1 || plan[0].ToNode != "gpu-l4-spot-tainted" {
 			t.Fatalf("expected eviction to gpu-l4-spot-tainted once tolerated, got %+v", plan)
 		}
 	})
@@ -340,12 +377,12 @@ func TestPlan(t *testing.T) {
 			Pods:        []*v1.Pod{pod},
 		}
 
-		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
+		if plan := Plan(context.Background(), now, baseCfg, snap); len(plan) != 0 {
 			t.Fatalf("expected 0 evictions when nodeSelector does not match target node, got %+v", plan)
 		}
 
 		spot.Labels["pool"] = "online"
-		if plan := Plan(now, baseCfg, snap); len(plan) != 1 || plan[0].ToNode != "gpu-l4-spot-2" {
+		if plan := Plan(context.Background(), now, baseCfg, snap); len(plan) != 1 || plan[0].ToNode != "gpu-l4-spot-2" {
 			t.Fatalf("expected eviction once target node matches nodeSelector, got %+v", plan)
 		}
 	})
@@ -363,7 +400,7 @@ func TestPlan(t *testing.T) {
 			Pods:        []*v1.Pod{pod},
 		}
 
-		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
+		if plan := Plan(context.Background(), now, baseCfg, snap); len(plan) != 0 {
 			t.Fatalf("expected 0 evictions when target node lacks memory, got %+v", plan)
 		}
 	})
@@ -397,7 +434,7 @@ func TestPlan(t *testing.T) {
 		}
 
 		// Moving podB from zone-b to zone-a would make skew = 2 - 0 = 2 > maxSkew(1).
-		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
+		if plan := Plan(context.Background(), now, baseCfg, snap); len(plan) != 0 {
 			t.Fatalf("expected 0 evictions due to PodTopologySpread maxSkew=1, got %+v", plan)
 		}
 	})
@@ -425,7 +462,7 @@ func TestPlan(t *testing.T) {
 			Pods:        []*v1.Pod{p1, p2},
 		}
 
-		plan := Plan(now, cfg, snap)
+		plan := Plan(context.Background(), now, cfg, snap)
 		if len(plan) != 1 {
 			t.Fatalf("expected memory reservation to cap evictions to 1, got %d: %+v", len(plan), plan)
 		}
@@ -464,7 +501,7 @@ func TestPlan(t *testing.T) {
 			},
 		}
 
-		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
+		if plan := Plan(context.Background(), now, baseCfg, snap); len(plan) != 0 {
 			t.Fatalf("expected 0 evictions due to cross-namespace PodAntiAffinity, got %+v", plan)
 		}
 	})
@@ -512,7 +549,7 @@ func TestPlan(t *testing.T) {
 			},
 		}
 
-		plan := Plan(now, cfg, snap)
+		plan := Plan(context.Background(), now, cfg, snap)
 		if len(plan) != 1 || plan[0].FromNode != "gpu-l4-od-b" || plan[0].ToNode != "gpu-l4-spot-a" {
 			t.Fatalf("expected exactly 1 eviction from gpu-l4-od-b to gpu-l4-spot-a without violating maxSkew=1, got %d: %+v", len(plan), plan)
 		}
@@ -535,7 +572,7 @@ func TestPlan(t *testing.T) {
 			},
 		}
 
-		plan := Plan(now, baseCfg, snap)
+		plan := Plan(context.Background(), now, baseCfg, snap)
 		if len(plan) != 1 || plan[0].Pod.Name != "llama-8b-1" || plan[0].ToNode != "gpu-l4-spot-2" {
 			t.Fatalf("expected stale Pending pod not to block healthy rebalancing, got %+v", plan)
 		}
@@ -576,7 +613,7 @@ func TestPlan(t *testing.T) {
 		}
 
 		// Cluster has 4 GPU pods -> budget=1. None of crashPod, staleUnready, or staleTerminating should consume it.
-		plan := Plan(now, baseCfg, snap)
+		plan := Plan(context.Background(), now, baseCfg, snap)
 		if len(plan) != 1 || plan[0].Pod.Name != "llama-8b-1" {
 			t.Fatalf("expected healthy pod to rebalance despite CrashLoopBackOff, stale unready, and stale terminating pods, got %+v", plan)
 		}
@@ -713,7 +750,7 @@ func TestPlan(t *testing.T) {
 			PVs:  []*v1.PersistentVolume{sharedPV, zonalPV, localPV},
 		}
 
-		plan := Plan(now, cfg, snap)
+		plan := Plan(context.Background(), now, cfg, snap)
 		if len(plan) != 1 || plan[0].Pod.Name != "shared-pvc-pod" || plan[0].ToNode != "gpu-l4-spot-b" {
 			t.Fatalf("expected only shared-pvc-pod to rebalance to gpu-l4-spot-b, got %+v", plan)
 		}
@@ -724,7 +761,7 @@ func TestPlan(t *testing.T) {
 		spotZoneA.Labels["kubernetes.io/hostname"] = "gpu-l4-spot-a"
 		snap.Nodes = append(snap.Nodes, spotZoneA)
 
-		plan = Plan(now, cfg, snap)
+		plan = Plan(context.Background(), now, cfg, snap)
 		if len(plan) != 2 {
 			t.Fatalf("expected shared-pvc-pod and zonal-pvc-pod to rebalance when zone-a spot node exists, got %d: %+v", len(plan), plan)
 		}
@@ -805,7 +842,7 @@ func TestPlan(t *testing.T) {
 			CSINodes:    []*storagev1.CSINode{csiNodeSpot},
 		}
 
-		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
+		if plan := Plan(context.Background(), now, baseCfg, snap); len(plan) != 0 {
 			t.Fatalf("expected 0 evictions when target node exceeds CSI NodeVolumeLimits, got %+v", plan)
 		}
 	})
@@ -878,7 +915,7 @@ func TestPlan(t *testing.T) {
 			VolumeAttachments: []*storagev1.VolumeAttachment{danglingVA},
 		}
 
-		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
+		if plan := Plan(context.Background(), now, baseCfg, snap); len(plan) != 0 {
 			t.Fatalf("expected 0 evictions when dangling VolumeAttachment exhausts CSI limit, got %+v", plan)
 		}
 	})
@@ -939,7 +976,7 @@ func TestPlan(t *testing.T) {
 			PVs:         []*v1.PersistentVolume{oldPV},
 		}
 
-		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
+		if plan := Plan(context.Background(), now, baseCfg, snap); len(plan) != 0 {
 			t.Fatalf("expected 0 evictions for pod with generic ephemeral volume, got %+v", plan)
 		}
 	})
@@ -987,7 +1024,7 @@ func TestPlan(t *testing.T) {
 			PVs:         []*v1.PersistentVolume{rwoPV},
 		}
 
-		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
+		if plan := Plan(context.Background(), now, baseCfg, snap); len(plan) != 0 {
 			t.Fatalf("expected 0 evictions for two replicas sharing a ReadWriteOnce PVC, got %+v", plan)
 		}
 	})
@@ -1011,9 +1048,9 @@ func TestPlan(t *testing.T) {
 		}}
 
 		odBalanced := map[string]string{
-			api.AnnotationMinVRAMGB:   "24",
-			api.AnnotationSpotPolicy:  "forbidden",
-			api.AnnotationCostProfile: "balanced",
+			kube.AnnotationMinVRAMGB:   "24",
+			kube.AnnotationSpotPolicy:  "forbidden",
+			kube.AnnotationCostProfile: "balanced",
 		}
 		pod := testPod("soft-pref-pod", "gpu-l4-od-1", "rs-soft", 1, 10*time.Minute, now, odBalanced)
 		pod.Spec.Affinity = &v1.Affinity{
@@ -1037,14 +1074,14 @@ func TestPlan(t *testing.T) {
 			Pods:        []*v1.Pod{pod},
 		}
 
-		if plan := Plan(now, baseCfg, snap); len(plan) != 0 {
+		if plan := Plan(context.Background(), now, baseCfg, snap); len(plan) != 0 {
 			t.Fatalf("expected 0 evictions when PreferNoSchedule + soft NodeAffinity outweigh GPUScheduler gain, got %+v", plan)
 		}
 
 		// Removing the PreferNoSchedule taint and soft affinity lets GPUScheduler's 25% savings win cleanly.
 		cheaper.Spec.Taints = nil
 		pod.Spec.Affinity = nil
-		plan := Plan(now, baseCfg, snap)
+		plan := Plan(context.Background(), now, baseCfg, snap)
 		if len(plan) != 1 || plan[0].ToNode != "gpu-l4-cheap" {
 			t.Fatalf("expected eviction to gpu-l4-cheap once competing soft scorers are removed, got %+v", plan)
 		}
@@ -1088,7 +1125,7 @@ func TestPlan(t *testing.T) {
 			PVs:         []*v1.PersistentVolume{rwopPV},
 		}
 
-		plan := Plan(now, baseCfg, snap)
+		plan := Plan(context.Background(), now, baseCfg, snap)
 		if len(plan) != 1 || plan[0].Pod.Name != "rwop-pod" || plan[0].ToNode != "gpu-l4-spot-2" {
 			t.Fatalf("expected exclusively used RWOP PVC pod to rebalance to gpu-l4-spot-2, got %+v", plan)
 		}
@@ -1131,8 +1168,8 @@ profiles:
 
 		// With custom GPUScheduler weight=1 (max 100 pts), PreferNoSchedule (weight=3 -> 300 pts) wins on od-1 -> 0 evictions.
 		cfgLowWeight := baseCfg
-		cfgLowWeight.SchedulerProfile = customProfile
-		if plan := Plan(now, cfgLowWeight, snap); len(plan) != 0 {
+		cfgLowWeight.EvaluatorFactory = testEvaluatorFactory(customProfile)
+		if plan := Plan(context.Background(), now, cfgLowWeight, snap); len(plan) != 0 {
 			t.Fatalf("expected 0 evictions with custom GPUScheduler weight=1 against PreferNoSchedule, got %+v", plan)
 		}
 
@@ -1145,8 +1182,8 @@ profiles:
 			}
 		}
 		cfgHighWeight := baseCfg
-		cfgHighWeight.SchedulerProfile = highWeightProfile
-		if plan := Plan(now, cfgHighWeight, snap); len(plan) != 1 || plan[0].ToNode != "gpu-l4-spot-2" {
+		cfgHighWeight.EvaluatorFactory = testEvaluatorFactory(highWeightProfile)
+		if plan := Plan(context.Background(), now, cfgHighWeight, snap); len(plan) != 1 || plan[0].ToNode != "gpu-l4-spot-2" {
 			t.Fatalf("expected eviction to gpu-l4-spot-2 with custom GPUScheduler weight=30, got %+v", plan)
 		}
 	})
@@ -1172,7 +1209,7 @@ profiles:
 			},
 		}
 
-		plan := Plan(now, cfg, snap)
+		plan := Plan(context.Background(), now, cfg, snap)
 		if len(plan) != 2 {
 			t.Fatalf("expected 2 evictions (spot-1 then recomputed spot-2), got %d: %+v", len(plan), plan)
 		}

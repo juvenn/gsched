@@ -18,14 +18,14 @@ import (
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
 
-	"gsched/pkg/api"
+	"gsched/internal/kube"
 )
 
 func TestRebalancing(t *testing.T) {
 	spotPrefs := map[string]string{
-		api.AnnotationMinVRAMGB:   "24",
-		api.AnnotationSpotPolicy:  "preferred",
-		api.AnnotationCostProfile: "cheapest",
+		kube.AnnotationMinVRAMGB:   "24",
+		kube.AnnotationSpotPolicy:  "preferred",
+		kube.AnnotationCostProfile: "cheapest",
 	}
 
 	costRebalanceAndSingleReplicaGuard := features.New("Live Cost Rebalancing & Single-Replica Protection").
@@ -222,7 +222,7 @@ func TestRebalancing(t *testing.T) {
 
 			// 1. Create a permanently unschedulable GPU pod (impossible VRAM).
 			stuckPod := makeGPUPod("stuck-vram-e2e", "stuck-vram-e2e", 1, map[string]string{
-				api.AnnotationMinVRAMGB: "160",
+				kube.AnnotationMinVRAMGB: "160",
 			})
 			if err := r.Create(ctx, stuckPod); err != nil {
 				t.Fatalf("creating stuck-vram-e2e pod: %v", err)

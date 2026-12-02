@@ -1,4 +1,4 @@
-package rebalancer
+package rebalance
 
 import (
 	"context"
@@ -10,27 +10,22 @@ import (
 	"sync"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
-	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
-	appslisters "k8s.io/client-go/listers/apps/v1"
-	corelisters "k8s.io/client-go/listers/core/v1"
-	storagelisters "k8s.io/client-go/listers/storage/v1"
 	restclient "k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/klog/v2"
-	schedconfig "k8s.io/kubernetes/pkg/scheduler/apis/config"
+
+	"gsched/internal/kube"
 )
 
 const (
@@ -45,29 +40,15 @@ var (
 	startRunnerFunc = startRunner
 )
 
-// Runner executes periodic GPU rebalancing cycles using shared client-go Informer caches
+// Runner executes periodic GPU rebalancing cycles using shared cluster observations
 // and the policy/v1 Eviction API.
 type Runner struct {
-	cfg               Config
-	client            kubernetes.Interface
-	leaseClient       kubernetes.Interface
-	podLister         corelisters.PodLister
-	nodeLister        corelisters.NodeLister
-	rsLister          appslisters.ReplicaSetLister
-	svcLister         corelisters.ServiceLister
-	rcLister          corelisters.ReplicationControllerLister
-	stsLister         appslisters.StatefulSetLister
-	nsLister          corelisters.NamespaceLister
-	pvcLister         corelisters.PersistentVolumeClaimLister
-	pvLister          corelisters.PersistentVolumeLister
-	scLister          storagelisters.StorageClassLister
-	csiNodeLister     storagelisters.CSINodeLister
-	csiDriverLister   storagelisters.CSIDriverLister
-	csiCapacityLister storagelisters.CSIStorageCapacityLister
-	vaLister          storagelisters.VolumeAttachmentLister
-	recorder          events.EventRecorder
-	synced            []cache.InformerSynced
-	now               func() time.Time
+	cfg         Config
+	client      kubernetes.Interface
+	leaseClient kubernetes.Interface
+	observer    SnapshotProvider
+	recorder    events.EventRecorder
+	now         func() time.Time
 
 	mu             sync.Mutex
 	lastRebalanced time.Time
@@ -75,7 +56,6 @@ type Runner struct {
 
 // StartFromEnv loads GSCHED_* configuration and, if enabled, starts the background rebalancer
 // sharing kube-scheduler's InformerFactory, ClientSet, and EventRecorder.
-// When schedulerProfile is non-nil, the rebalancer simulator uses that exact kube-scheduler profile.
 // When leader election is enabled and kubeConfig is non-nil, a dedicated low-QPS client with a
 // bounded request timeout is created lazily once to isolate Lease renewals from scheduler traffic.
 func StartFromEnv(
@@ -84,7 +64,7 @@ func StartFromEnv(
 	kubeConfig *restclient.Config,
 	informerFactory informers.SharedInformerFactory,
 	recorder events.EventRecorder,
-	schedulerProfile *schedconfig.KubeSchedulerProfile,
+	evaluatorFactory EvaluatorFactory,
 ) error {
 	cfg, err := LoadConfigFromEnv()
 	if err != nil {
@@ -97,7 +77,7 @@ func StartFromEnv(
 	if client == nil || informerFactory == nil {
 		return fmt.Errorf("rebalancer requires non-nil client and informerFactory")
 	}
-	cfg.SchedulerProfile = schedulerProfile
+	cfg.EvaluatorFactory = evaluatorFactory
 
 	var startErr error
 	started := false
@@ -136,61 +116,19 @@ func startRunner(
 	recorder events.EventRecorder,
 ) *Runner {
 	// Register informers before kube-scheduler starts the shared factory.
-	podInformer := informerFactory.Core().V1().Pods()
-	nodeInformer := informerFactory.Core().V1().Nodes()
-	rsInformer := informerFactory.Apps().V1().ReplicaSets()
-	svcInformer := informerFactory.Core().V1().Services()
-	rcInformer := informerFactory.Core().V1().ReplicationControllers()
-	stsInformer := informerFactory.Apps().V1().StatefulSets()
-	nsInformer := informerFactory.Core().V1().Namespaces()
-	pvcInformer := informerFactory.Core().V1().PersistentVolumeClaims()
-	pvInformer := informerFactory.Core().V1().PersistentVolumes()
-	scInformer := informerFactory.Storage().V1().StorageClasses()
-	csiNodeInformer := informerFactory.Storage().V1().CSINodes()
-	csiDriverInformer := informerFactory.Storage().V1().CSIDrivers()
-	csiCapacityInformer := informerFactory.Storage().V1().CSIStorageCapacities()
-	vaInformer := informerFactory.Storage().V1().VolumeAttachments()
+	observer := kube.NewClusterObserver(informerFactory)
 
 	if cfg.LeaderElect {
 		cfg.LeaderIdentity = uniqueLeaderIdentity(cfg.LeaderIdentity)
 	}
 
 	runner := &Runner{
-		cfg:               cfg,
-		client:            client,
-		leaseClient:       leaseClient,
-		podLister:         podInformer.Lister(),
-		nodeLister:        nodeInformer.Lister(),
-		rsLister:          rsInformer.Lister(),
-		svcLister:         svcInformer.Lister(),
-		rcLister:          rcInformer.Lister(),
-		stsLister:         stsInformer.Lister(),
-		nsLister:          nsInformer.Lister(),
-		pvcLister:         pvcInformer.Lister(),
-		pvLister:          pvInformer.Lister(),
-		scLister:          scInformer.Lister(),
-		csiNodeLister:     csiNodeInformer.Lister(),
-		csiDriverLister:   csiDriverInformer.Lister(),
-		csiCapacityLister: csiCapacityInformer.Lister(),
-		vaLister:          vaInformer.Lister(),
-		recorder:          recorder,
-		synced: []cache.InformerSynced{
-			podInformer.Informer().HasSynced,
-			nodeInformer.Informer().HasSynced,
-			rsInformer.Informer().HasSynced,
-			svcInformer.Informer().HasSynced,
-			rcInformer.Informer().HasSynced,
-			stsInformer.Informer().HasSynced,
-			nsInformer.Informer().HasSynced,
-			pvcInformer.Informer().HasSynced,
-			pvInformer.Informer().HasSynced,
-			scInformer.Informer().HasSynced,
-			csiNodeInformer.Informer().HasSynced,
-			csiDriverInformer.Informer().HasSynced,
-			csiCapacityInformer.Informer().HasSynced,
-			vaInformer.Informer().HasSynced,
-		},
-		now: time.Now,
+		cfg:         cfg,
+		client:      client,
+		leaseClient: leaseClient,
+		observer:    observer,
+		recorder:    recorder,
+		now:         time.Now,
 	}
 
 	klog.InfoS("Starting embedded GPU rebalancer",
@@ -229,10 +167,12 @@ func uniqueLeaderIdentity(base string) string {
 // Run blocks until ctx is canceled, executing RunOnce on a jittered periodic interval.
 // When LeaderElect is enabled, only the holder of the coordination.k8s.io/v1 Lease runs the loop.
 func (r *Runner) Run(ctx context.Context) {
-	if len(r.synced) > 0 {
-		if !cache.WaitForCacheSync(ctx.Done(), r.synced...) {
-			klog.InfoS("GPU rebalancer stopped before informer caches synced")
-			return
+	if r.observer != nil {
+		if synced := r.observer.Synced(); len(synced) > 0 {
+			if !cache.WaitForCacheSync(ctx.Done(), synced...) {
+				klog.InfoS("GPU rebalancer stopped before informer caches synced")
+				return
+			}
 		}
 	}
 
@@ -369,112 +309,12 @@ func (r *Runner) RunOnce(ctx context.Context) error {
 		}
 	}
 
-	nodes, err := r.nodeLister.List(labels.Everything())
+	snap, err := r.observer.Snapshot()
 	if err != nil {
-		return fmt.Errorf("listing nodes: %w", err)
-	}
-	pods, err := r.podLister.List(labels.Everything())
-	if err != nil {
-		return fmt.Errorf("listing pods: %w", err)
-	}
-	replicaSets, err := r.rsLister.List(labels.Everything())
-	if err != nil {
-		return fmt.Errorf("listing replicasets: %w", err)
-	}
-	var services []*v1.Service
-	if r.svcLister != nil {
-		services, err = r.svcLister.List(labels.Everything())
-		if err != nil {
-			return fmt.Errorf("listing services: %w", err)
-		}
-	}
-	var replicationControllers []*v1.ReplicationController
-	if r.rcLister != nil {
-		replicationControllers, err = r.rcLister.List(labels.Everything())
-		if err != nil {
-			return fmt.Errorf("listing replicationcontrollers: %w", err)
-		}
-	}
-	var statefulSets []*appsv1.StatefulSet
-	if r.stsLister != nil {
-		statefulSets, err = r.stsLister.List(labels.Everything())
-		if err != nil {
-			return fmt.Errorf("listing statefulsets: %w", err)
-		}
-	}
-	var namespaces []*v1.Namespace
-	if r.nsLister != nil {
-		namespaces, err = r.nsLister.List(labels.Everything())
-		if err != nil {
-			return fmt.Errorf("listing namespaces: %w", err)
-		}
-	}
-	var pvcs []*v1.PersistentVolumeClaim
-	if r.pvcLister != nil {
-		pvcs, err = r.pvcLister.List(labels.Everything())
-		if err != nil {
-			return fmt.Errorf("listing persistentvolumeclaims: %w", err)
-		}
-	}
-	var pvs []*v1.PersistentVolume
-	if r.pvLister != nil {
-		pvs, err = r.pvLister.List(labels.Everything())
-		if err != nil {
-			return fmt.Errorf("listing persistentvolumes: %w", err)
-		}
-	}
-	var storageClasses []*storagev1.StorageClass
-	if r.scLister != nil {
-		storageClasses, err = r.scLister.List(labels.Everything())
-		if err != nil {
-			return fmt.Errorf("listing storageclasses: %w", err)
-		}
-	}
-	var csiNodes []*storagev1.CSINode
-	if r.csiNodeLister != nil {
-		csiNodes, err = r.csiNodeLister.List(labels.Everything())
-		if err != nil {
-			return fmt.Errorf("listing csinodes: %w", err)
-		}
-	}
-	var csiDrivers []*storagev1.CSIDriver
-	if r.csiDriverLister != nil {
-		csiDrivers, err = r.csiDriverLister.List(labels.Everything())
-		if err != nil {
-			return fmt.Errorf("listing csidrivers: %w", err)
-		}
-	}
-	var csiCapacities []*storagev1.CSIStorageCapacity
-	if r.csiCapacityLister != nil {
-		csiCapacities, err = r.csiCapacityLister.List(labels.Everything())
-		if err != nil {
-			return fmt.Errorf("listing csistoragecapacities: %w", err)
-		}
-	}
-	var volumeAttachments []*storagev1.VolumeAttachment
-	if r.vaLister != nil {
-		volumeAttachments, err = r.vaLister.List(labels.Everything())
-		if err != nil {
-			return fmt.Errorf("listing volumeattachments: %w", err)
-		}
+		return err
 	}
 
-	plan := Plan(now, r.cfg, ClusterSnapshot{
-		Nodes:                  nodes,
-		Pods:                   pods,
-		ReplicaSets:            replicaSets,
-		Services:               services,
-		ReplicationControllers: replicationControllers,
-		StatefulSets:           statefulSets,
-		Namespaces:             namespaces,
-		PVCs:                   pvcs,
-		PVs:                    pvs,
-		StorageClasses:         storageClasses,
-		CSINodes:               csiNodes,
-		CSIDrivers:             csiDrivers,
-		CSIStorageCapacities:   csiCapacities,
-		VolumeAttachments:      volumeAttachments,
-	})
+	plan := Plan(ctx, now, r.cfg, snap)
 
 	if len(plan) == 0 {
 		klog.V(3).InfoS("GPU rebalance cycle completed with no evictions")
@@ -497,6 +337,7 @@ func (r *Runner) RunOnce(ctx context.Context) error {
 				"fromNode", cand.FromNode,
 				"toNode", cand.ToNode,
 				"reason", cand.Reason,
+				"explanation", cand.Explanation,
 				"hourlySavingsUSD", fmt.Sprintf("%.2f", cand.HourlySavingsUSD),
 			)
 			r.emitEvent(cand.Pod, "RebalanceDryRun", msg)
@@ -531,6 +372,7 @@ func (r *Runner) RunOnce(ctx context.Context) error {
 			"fromNode", cand.FromNode,
 			"toNode", cand.ToNode,
 			"reason", cand.Reason,
+			"explanation", cand.Explanation,
 			"hourlySavingsUSD", fmt.Sprintf("%.2f", cand.HourlySavingsUSD),
 		)
 		r.emitEvent(cand.Pod, "RebalanceEvicted", msg)

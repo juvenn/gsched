@@ -8,7 +8,7 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config/scheme"
 
-	"gsched/pkg/plugin"
+	"gsched/internal/scheduler"
 )
 
 func TestSchedulerConfigYAML(t *testing.T) {
@@ -39,12 +39,12 @@ func TestSchedulerConfigYAML(t *testing.T) {
 
 	foundScore := false
 	for _, s := range p.Score.Enabled {
-		if s.Name == plugin.Name && s.Weight == 10 {
+		if s.Name == scheduler.Name && s.Weight == 10 {
 			foundScore = true
 		}
 	}
 	if !foundScore {
-		t.Fatalf("expected %s enabled in Score with weight 10, got %+v", plugin.Name, p.Score.Enabled)
+		t.Fatalf("expected %s enabled in Score with weight 10, got %+v", scheduler.Name, p.Score.Enabled)
 	}
 
 	loaded, err := loadSchedulerProfileFromArgs([]string{"--config=" + cfgPath}, "gsched")

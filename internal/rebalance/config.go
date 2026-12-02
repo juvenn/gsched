@@ -1,4 +1,4 @@
-package rebalancer
+package rebalance
 
 import (
 	"fmt"
@@ -6,8 +6,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"k8s.io/kubernetes/pkg/scheduler/apis/config"
 )
 
 const (
@@ -48,10 +46,8 @@ type Config struct {
 	RenewDeadline  time.Duration
 	RetryPeriod    time.Duration
 
-	// SchedulerProfile optionally provides the decoded kube-scheduler profile
-	// (including custom plugin weights/args) for the rebalancer simulator.
-	// When nil, upstream kube-scheduler defaults + GPUScheduler (weight 10) are used.
-	SchedulerProfile *config.KubeSchedulerProfile
+	// EvaluatorFactory constructs a placement evaluator for each rebalance cycle snapshot.
+	EvaluatorFactory EvaluatorFactory
 }
 
 // DefaultConfig returns safe production defaults tuned to avoid thundering-herd disruption.

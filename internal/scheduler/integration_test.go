@@ -1,4 +1,4 @@
-package plugin
+package scheduler
 
 import (
 	"context"
@@ -18,7 +18,7 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	"k8s.io/kubernetes/pkg/scheduler/metrics"
 
-	"gsched/pkg/api"
+	"gsched/internal/kube"
 )
 
 func init() {
@@ -91,7 +91,7 @@ func newIntegrationFramework(t *testing.T, gpuWeight int32, nodes ...*framework.
 						Resources: []config.ResourceSpec{
 							{Name: string(v1.ResourceCPU), Weight: 1},
 							{Name: string(v1.ResourceMemory), Weight: 1},
-							{Name: string(api.ResourceNvidiaGPU), Weight: 1},
+							{Name: string(kube.ResourceNvidiaGPU), Weight: 1},
 						},
 					},
 				},
@@ -119,9 +119,9 @@ func TestFrameworkIntegration(t *testing.T) {
 		fwk, nodeInfos := newIntegrationFramework(t, 10, usedSpot, emptySpot, fullSpot)
 
 		pod := makeGPUPod("llama-8b-replica", 1, map[string]string{
-			api.AnnotationMinVRAMGB:   "24",
-			api.AnnotationSpotPolicy:  "preferred",
-			api.AnnotationCostProfile: "cheapest",
+			kube.AnnotationMinVRAMGB:   "24",
+			kube.AnnotationSpotPolicy:  "preferred",
+			kube.AnnotationCostProfile: "cheapest",
 		})
 
 		state := framework.NewCycleState()

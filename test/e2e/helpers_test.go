@@ -16,7 +16,7 @@ import (
 	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
 	"sigs.k8s.io/e2e-framework/klient/wait"
 
-	"gsched/pkg/api"
+	"gsched/internal/kube"
 )
 
 func waitForScheduledPods(ctx context.Context, r *resources.Resources, labelSelector string, expected int) ([]v1.Pod, error) {
@@ -77,8 +77,8 @@ func makeGPUPod(name, appLabel string, gpus int64, annotations map[string]string
 				Name:  "vllm",
 				Image: "vllm/vllm-openai:latest",
 				Resources: v1.ResourceRequirements{
-					Limits:   v1.ResourceList{api.ResourceNvidiaGPU: q},
-					Requests: v1.ResourceList{api.ResourceNvidiaGPU: q},
+					Limits:   v1.ResourceList{kube.ResourceNvidiaGPU: q},
+					Requests: v1.ResourceList{kube.ResourceNvidiaGPU: q},
 				},
 			}},
 		},
@@ -106,8 +106,8 @@ func makeGPUDeployment(name string, replicas int32, gpus int64, annotations map[
 						Name:  "vllm",
 						Image: "vllm/vllm-openai:latest",
 						Resources: v1.ResourceRequirements{
-							Limits:   v1.ResourceList{api.ResourceNvidiaGPU: q},
-							Requests: v1.ResourceList{api.ResourceNvidiaGPU: q},
+							Limits:   v1.ResourceList{kube.ResourceNvidiaGPU: q},
+							Requests: v1.ResourceList{kube.ResourceNvidiaGPU: q},
 						},
 					}},
 				},
@@ -123,14 +123,14 @@ func makeKWOKGPUNode(name, model string, vramGB int, interconnect, tier, cost st
 			Name: name,
 			Annotations: map[string]string{
 				"kwok.x-k8s.io/node":         "fake",
-				api.AnnotationCostPerGPUHour: cost,
+				kube.AnnotationCostPerGPUHour: cost,
 			},
 			Labels: map[string]string{
 				"type":                "kwok",
-				api.LabelGPUModel:     model,
-				api.LabelGPUVRAMGB:    fmt.Sprintf("%d", vramGB),
-				api.LabelInterconnect: interconnect,
-				api.LabelPricingTier:  tier,
+				kube.LabelGPUModel:     model,
+				kube.LabelGPUVRAMGB:    fmt.Sprintf("%d", vramGB),
+				kube.LabelInterconnect: interconnect,
+				kube.LabelPricingTier:  tier,
 			},
 		},
 		Status: v1.NodeStatus{
@@ -138,13 +138,13 @@ func makeKWOKGPUNode(name, model string, vramGB int, interconnect, tier, cost st
 				v1.ResourceCPU:        resource.MustParse("32"),
 				v1.ResourceMemory:     resource.MustParse("128Gi"),
 				v1.ResourcePods:       resource.MustParse("110"),
-				api.ResourceNvidiaGPU: gpuQty,
+				kube.ResourceNvidiaGPU: gpuQty,
 			},
 			Capacity: v1.ResourceList{
 				v1.ResourceCPU:        resource.MustParse("32"),
 				v1.ResourceMemory:     resource.MustParse("128Gi"),
 				v1.ResourcePods:       resource.MustParse("110"),
-				api.ResourceNvidiaGPU: gpuQty,
+				kube.ResourceNvidiaGPU: gpuQty,
 			},
 			Phase: v1.NodeRunning,
 		},

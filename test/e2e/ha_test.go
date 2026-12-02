@@ -19,7 +19,7 @@ import (
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
 
-	"gsched/pkg/api"
+	"gsched/internal/kube"
 )
 
 func TestHALeaderElection(t *testing.T) {
@@ -136,8 +136,8 @@ func TestHALeaderElection(t *testing.T) {
 
 			// Verify GPU scheduling succeeds after failover.
 			pod := makeGPUPod("failover-sched-test", "failover-sched-test", 1, map[string]string{
-				api.AnnotationMinVRAMGB:   "16",
-				api.AnnotationCostProfile: "cheapest",
+				kube.AnnotationMinVRAMGB:   "16",
+				kube.AnnotationCostProfile: "cheapest",
 			})
 			if err := applyManifest(ctx, pod, cfg); err != nil {
 				t.Fatalf("creating failover-sched-test pod: %v", err)

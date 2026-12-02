@@ -19,13 +19,13 @@ import (
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
 
-	"gsched/pkg/api"
+	"gsched/internal/kube"
 )
 
 func TestScheduling(t *testing.T) {
 	costAndSpillover := features.New("Cost + Bin-Packing + Graceful Spillover").
 		Setup(func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
-			file := filepath.Join(repoRoot, "manifests", "examples", "llama-8b-api.yaml")
+			file := filepath.Join(repoRoot, "manifests", "examples", "llama-8b-kube.yaml")
 			if err := decoder.DecodeEachFile(ctx, os.DirFS(filepath.Dir(file)), filepath.Base(file),
 				decoder.CreateHandler(cfg.Client().Resources()),
 				decoder.MutateNamespace("default"),
@@ -96,9 +96,9 @@ func TestScheduling(t *testing.T) {
 	reservedPreference := features.New("Reserved vs On-Demand Preference").
 		Setup(func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
 			pod := makeGPUPod("reserved-test", "reserved-test", 1, map[string]string{
-				api.AnnotationMinVRAMGB:   "40",
-				api.AnnotationSpotPolicy:  "forbidden",
-				api.AnnotationCostProfile: "balanced",
+				kube.AnnotationMinVRAMGB:   "40",
+				kube.AnnotationSpotPolicy:  "forbidden",
+				kube.AnnotationCostProfile: "balanced",
 			})
 			if err := applyManifest(ctx, pod, cfg); err != nil {
 				t.Fatalf("creating reserved-test pod: %v", err)
@@ -130,7 +130,7 @@ func TestScheduling(t *testing.T) {
 	unschedulableDiagnostics := features.New("Unschedulable Diagnostics").
 		Setup(func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
 			pod := makeGPUPod("impossible-vram", "impossible-vram", 1, map[string]string{
-				api.AnnotationMinVRAMGB: "160",
+				kube.AnnotationMinVRAMGB: "160",
 			})
 			if err := applyManifest(ctx, pod, cfg); err != nil {
 				t.Fatalf("creating impossible-vram pod: %v", err)

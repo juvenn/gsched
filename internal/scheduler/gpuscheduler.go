@@ -1,16 +1,16 @@
-package plugin
+package scheduler
 
 import (
 	"context"
 	"fmt"
-	"math"
 	"sync"
 
 	v1 "k8s.io/api/core/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 
-	"gsched/pkg/api"
+	"gsched/internal/kube"
+	"gsched/internal/policy"
 )
 
 const (
@@ -20,20 +20,12 @@ const (
 	cycleStateKey framework.StateKey = "gsched/" + Name
 )
 
-// nodeRawMetrics stores per-node scoring inputs collected during Score for NormalizeScore.
-type nodeRawMetrics struct {
-	costPerGPUHour   float64
-	topologyScore    float64
-	binPackScore     float64
-	pricingTierScore float64
-}
-
-// cycleState holds parsed pod requirements and concurrent per-node score metrics for one scheduling cycle.
+// cycleState holds parsed pod requirements and concurrent per-node evaluations for one scheduling cycle.
 type cycleState struct {
-	req *api.PodGPURequirements
+	req policy.Requirements
 
-	mu         sync.Mutex
-	nodeScores map[string]nodeRawMetrics
+	mu          sync.Mutex
+	evaluations map[string]policy.Evaluation
 }
 
 // Clone implements framework.StateData.
@@ -41,30 +33,37 @@ func (s *cycleState) Clone() framework.StateData {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	copied := make(map[string]nodeRawMetrics, len(s.nodeScores))
-	for k, v := range s.nodeScores {
+	copied := make(map[string]policy.Evaluation, len(s.evaluations))
+	for k, v := range s.evaluations {
 		copied[k] = v
 	}
 	return &cycleState{
-		req:        s.req,
-		nodeScores: copied,
+		req:         s.req,
+		evaluations: copied,
 	}
 }
 
-func (s *cycleState) setNodeMetrics(nodeName string, m nodeRawMetrics) {
+func (s *cycleState) setEvaluation(nodeName string, ev policy.Evaluation) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.nodeScores[nodeName] = m
+	s.evaluations[nodeName] = ev
 }
 
-func (s *cycleState) getNodeMetrics(nodeName string) (nodeRawMetrics, bool) {
+func (s *cycleState) snapshotEvaluations(names []string) map[string]policy.Evaluation {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	m, ok := s.nodeScores[nodeName]
-	return m, ok
+
+	out := make(map[string]policy.Evaluation, len(names))
+	for _, name := range names {
+		if ev, ok := s.evaluations[name]; ok {
+			out[name] = ev
+		}
+	}
+	return out
 }
 
-// GPUScheduler implements PreFilter, Filter, Score, and NormalizeScore for GPU-aware inference scheduling.
+// GPUScheduler implements PreFilter, Filter, PreScore, Score, and NormalizeScore
+// as a thin Kubernetes scheduler framework adapter over internal/policy.
 type GPUScheduler struct {
 	handle framework.Handle
 }
@@ -90,23 +89,23 @@ func (pl *GPUScheduler) Name() string {
 // PreFilter parses and validates Pod GPU annotations once per scheduling cycle.
 // Non-GPU pods are skipped so default scheduling handles them untouched.
 func (pl *GPUScheduler) PreFilter(_ context.Context, state *framework.CycleState, pod *v1.Pod) (*framework.PreFilterResult, *framework.Status) {
-	if api.RequestedGPUs(pod) == 0 {
+	if kube.RequestedGPUs(pod) == 0 {
 		return nil, framework.NewStatus(framework.Skip)
 	}
 
-	req, err := api.ParsePodGPURequirements(pod)
+	req, err := kube.ParsePodGPURequirements(pod)
 	if err != nil {
 		return nil, framework.NewStatus(framework.UnschedulableAndUnresolvable, err.Error())
 	}
 
 	state.Write(cycleStateKey, &cycleState{
-		req:        req,
-		nodeScores: make(map[string]nodeRawMetrics),
+		req:         req,
+		evaluations: make(map[string]policy.Evaluation),
 	})
 	return nil, framework.NewStatus(framework.Success)
 }
 
-// PreFilterExtensions returns nil (no AddPod/RemovePod preemption simulation in Phase 1).
+// PreFilterExtensions returns nil.
 func (pl *GPUScheduler) PreFilterExtensions() framework.PreFilterExtensions {
 	return nil
 }
@@ -123,58 +122,30 @@ func (pl *GPUScheduler) Filter(_ context.Context, state *framework.CycleState, _
 		return framework.NewStatus(framework.Error, "nodeInfo has nil node")
 	}
 
-	nodeGPU, err := api.ParseNodeGPUInfo(node)
+	nodeGPU, err := kube.ParseNodeGPUInfo(node)
 	if err != nil {
 		return framework.NewStatus(framework.Unschedulable, err.Error())
 	}
 
-	if ok, reason := MatchNode(cs.req, nodeGPU); !ok {
-		return framework.NewStatus(framework.Unschedulable, reason)
+	decision := policy.Match(cs.req, nodeGPU)
+	if !decision.Allowed {
+		return framework.NewStatus(framework.Unschedulable, decision.Reason)
 	}
 
 	return framework.NewStatus(framework.Success)
 }
 
-// MatchNode checks whether a node's GPU metadata satisfies a pod's hard GPU requirements.
-// Shared between GPUScheduler.Filter and the Phase 2 rebalancer to guarantee consistent decisions.
-func MatchNode(req *api.PodGPURequirements, nodeGPU *api.NodeGPUInfo) (bool, string) {
-	if nodeGPU.VRAMGB < req.MinVRAMGB {
-		return false, fmt.Sprintf("node GPU VRAM %dGB < required %dGB", nodeGPU.VRAMGB, req.MinVRAMGB)
-	}
-
-	if !req.AllowsModel(nodeGPU.Model) {
-		return false, fmt.Sprintf("node GPU model %q not in allowed models", nodeGPU.Model)
-	}
-
-	if nodeGPU.Interconnect.Rank() < req.MinTopology.Rank() {
-		return false, fmt.Sprintf("node interconnect %q does not meet required topology %q", nodeGPU.Interconnect, req.MinTopology)
-	}
-
-	switch req.SpotPolicy {
-	case api.SpotPolicyForbidden:
-		if nodeGPU.PricingTier == api.PricingTierSpot {
-			return false, "spot nodes are forbidden by pod spot-policy"
-		}
-	case api.SpotPolicyRequired:
-		if nodeGPU.PricingTier != api.PricingTierSpot {
-			return false, fmt.Sprintf("node pricing tier %q does not satisfy required spot-policy", nodeGPU.PricingTier)
-		}
-	}
-
-	return true, ""
-}
-
 // PreScore skips Score and NormalizeScore for non-GPU pods.
 func (pl *GPUScheduler) PreScore(_ context.Context, _ *framework.CycleState, pod *v1.Pod, _ []*framework.NodeInfo) *framework.Status {
-	if api.RequestedGPUs(pod) == 0 {
+	if kube.RequestedGPUs(pod) == 0 {
 		return framework.NewStatus(framework.Skip)
 	}
 	return framework.NewStatus(framework.Success)
 }
 
-// Score computes per-node sub-scores and records node cost into CycleState for NormalizeScore.
+// Score computes per-node GPU evaluations and records them into CycleState for NormalizeScore.
 func (pl *GPUScheduler) Score(_ context.Context, state *framework.CycleState, pod *v1.Pod, nodeName string) (int64, *framework.Status) {
-	if api.RequestedGPUs(pod) == 0 {
+	if kube.RequestedGPUs(pod) == 0 {
 		return 0, framework.NewStatus(framework.Success)
 	}
 	cs, err := readCycleState(state)
@@ -187,22 +158,18 @@ func (pl *GPUScheduler) Score(_ context.Context, state *framework.CycleState, po
 		return 0, framework.AsStatus(fmt.Errorf("getting node %q from snapshot: %w", nodeName, err))
 	}
 
-	nodeGPU, err := api.ParseNodeGPUInfo(nodeInfo.Node())
+	nodeGPU, err := kube.ParseNodeGPUInfo(nodeInfo.Node())
 	if err != nil {
 		return 0, framework.AsStatus(err)
 	}
 
-	totalGPUs := nodeInfo.Allocatable.ScalarResources[api.ResourceNvidiaGPU]
-	usedGPUs := nodeInfo.Requested.ScalarResources[api.ResourceNvidiaGPU]
+	usage := policy.Usage{
+		UsedGPUs:  nodeInfo.Requested.ScalarResources[kube.ResourceNvidiaGPU],
+		TotalGPUs: nodeInfo.Allocatable.ScalarResources[kube.ResourceNvidiaGPU],
+	}
+	cs.setEvaluation(nodeName, policy.Evaluate(cs.req, nodeGPU, usage))
 
-	cs.setNodeMetrics(nodeName, nodeRawMetrics{
-		costPerGPUHour:   nodeGPU.CostPerGPUHour,
-		topologyScore:    topologyScore(cs.req.RequestedGPUs, totalGPUs, nodeGPU.Interconnect),
-		binPackScore:     binPackScore(usedGPUs, cs.req.RequestedGPUs, totalGPUs),
-		pricingTierScore: pricingTierScore(cs.req.SpotPolicy, nodeGPU.PricingTier),
-	})
-
-	// Final weighted score is computed in NormalizeScore once min/max cost across feasible nodes is known.
+	// Final normalized score is computed in NormalizeScore once all feasible nodes are collected.
 	return 0, framework.NewStatus(framework.Success)
 }
 
@@ -211,9 +178,9 @@ func (pl *GPUScheduler) ScoreExtensions() framework.ScoreExtensions {
 	return pl
 }
 
-// NormalizeScore computes relative cost scores across all feasible nodes and applies the pod's cost-profile weights.
+// NormalizeScore delegates cross-node scoring to internal/policy.
 func (pl *GPUScheduler) NormalizeScore(_ context.Context, state *framework.CycleState, pod *v1.Pod, scores framework.NodeScoreList) *framework.Status {
-	if len(scores) == 0 || api.RequestedGPUs(pod) == 0 {
+	if len(scores) == 0 || kube.RequestedGPUs(pod) == 0 {
 		return framework.NewStatus(framework.Success)
 	}
 
@@ -222,30 +189,17 @@ func (pl *GPUScheduler) NormalizeScore(_ context.Context, state *framework.Cycle
 		return framework.AsStatus(err)
 	}
 
-	minCost := math.Inf(1)
-	maxCost := math.Inf(-1)
-	for _, ns := range scores {
-		m, ok := cs.getNodeMetrics(ns.Name)
-		if !ok {
-			continue
-		}
-		if m.costPerGPUHour < minCost {
-			minCost = m.costPerGPUHour
-		}
-		if m.costPerGPUHour > maxCost {
-			maxCost = m.costPerGPUHour
-		}
+	names := make([]string, len(scores))
+	for i, ns := range scores {
+		names[i] = ns.Name
 	}
-
-	weights := weightsForProfile(cs.req.CostProfile)
+	computed := policy.Score(cs.req, cs.snapshotEvaluations(names))
 	for i := range scores {
-		m, ok := cs.getNodeMetrics(scores[i].Name)
-		if !ok {
+		if score, ok := computed[scores[i].Name]; ok {
+			scores[i].Score = score
+		} else {
 			scores[i].Score = framework.MinNodeScore
-			continue
 		}
-		cScore := costScore(m.costPerGPUHour, minCost, maxCost)
-		scores[i].Score = combineScore(weights, cScore, m.topologyScore, m.binPackScore, m.pricingTierScore)
 	}
 
 	return framework.NewStatus(framework.Success)

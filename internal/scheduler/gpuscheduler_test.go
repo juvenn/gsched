@@ -1,4 +1,4 @@
-package plugin
+package scheduler
 
 import (
 	"context"
@@ -12,7 +12,7 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/backend/cache"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 
-	"gsched/pkg/api"
+	"gsched/internal/kube"
 )
 
 func makeGPUNode(name, model string, vram int, interconnect, tier, cost string, totalGPUs int64, usedGPUs int64) *framework.NodeInfo {
@@ -20,13 +20,13 @@ func makeGPUNode(name, model string, vram int, interconnect, tier, cost string, 
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name,
 			Labels: map[string]string{
-				api.LabelGPUModel:     model,
-				api.LabelGPUVRAMGB:    fmt.Sprintf("%d", vram),
-				api.LabelInterconnect: interconnect,
-				api.LabelPricingTier:  tier,
+				kube.LabelGPUModel:     model,
+				kube.LabelGPUVRAMGB:    fmt.Sprintf("%d", vram),
+				kube.LabelInterconnect: interconnect,
+				kube.LabelPricingTier:  tier,
 			},
 			Annotations: map[string]string{
-				api.AnnotationCostPerGPUHour: cost,
+				kube.AnnotationCostPerGPUHour: cost,
 			},
 		},
 		Status: v1.NodeStatus{
@@ -34,13 +34,13 @@ func makeGPUNode(name, model string, vram int, interconnect, tier, cost string, 
 				v1.ResourceCPU:        resource.MustParse("32"),
 				v1.ResourceMemory:     resource.MustParse("128Gi"),
 				v1.ResourcePods:       resource.MustParse("110"),
-				api.ResourceNvidiaGPU: *resource.NewQuantity(totalGPUs, resource.DecimalSI),
+				kube.ResourceNvidiaGPU: *resource.NewQuantity(totalGPUs, resource.DecimalSI),
 			},
 			Capacity: v1.ResourceList{
 				v1.ResourceCPU:        resource.MustParse("32"),
 				v1.ResourceMemory:     resource.MustParse("128Gi"),
 				v1.ResourcePods:       resource.MustParse("110"),
-				api.ResourceNvidiaGPU: *resource.NewQuantity(totalGPUs, resource.DecimalSI),
+				kube.ResourceNvidiaGPU: *resource.NewQuantity(totalGPUs, resource.DecimalSI),
 			},
 		},
 	}
@@ -68,8 +68,8 @@ func makeGPUPod(name string, gpus int64, annotations map[string]string) *v1.Pod 
 	}
 	if gpus > 0 {
 		q := *resource.NewQuantity(gpus, resource.DecimalSI)
-		p.Spec.Containers[0].Resources.Limits = v1.ResourceList{api.ResourceNvidiaGPU: q}
-		p.Spec.Containers[0].Resources.Requests = v1.ResourceList{api.ResourceNvidiaGPU: q}
+		p.Spec.Containers[0].Resources.Limits = v1.ResourceList{kube.ResourceNvidiaGPU: q}
+		p.Spec.Containers[0].Resources.Requests = v1.ResourceList{kube.ResourceNvidiaGPU: q}
 	}
 	return p
 }
@@ -122,7 +122,7 @@ func TestPreFilter(t *testing.T) {
 
 	t.Run("rejects invalid pod annotations", func(t *testing.T) {
 		state := framework.NewCycleState()
-		pod := makeGPUPod("bad", 1, map[string]string{api.AnnotationTopology: "infiniband"})
+		pod := makeGPUPod("bad", 1, map[string]string{kube.AnnotationTopology: "infiniband"})
 		_, status := pl.PreFilter(ctx, state, pod)
 		if status.Code() != framework.UnschedulableAndUnresolvable {
 			t.Fatalf("expected UnschedulableAndUnresolvable, got %v", status)
@@ -131,7 +131,7 @@ func TestPreFilter(t *testing.T) {
 
 	t.Run("succeeds and populates CycleState for valid GPU pod", func(t *testing.T) {
 		state := framework.NewCycleState()
-		pod := makeGPUPod("ok", 2, map[string]string{api.AnnotationMinVRAMGB: "24"})
+		pod := makeGPUPod("ok", 2, map[string]string{kube.AnnotationMinVRAMGB: "24"})
 		_, status := pl.PreFilter(ctx, state, pod)
 		if !status.IsSuccess() {
 			t.Fatalf("expected Success, got %v", status)
@@ -171,43 +171,43 @@ func TestFilter(t *testing.T) {
 		},
 		{
 			name:      "vram exact boundary passes",
-			pod:       makeGPUPod("p", 1, map[string]string{api.AnnotationMinVRAMGB: "24"}),
+			pod:       makeGPUPod("p", 1, map[string]string{kube.AnnotationMinVRAMGB: "24"}),
 			node:      l4OD,
 			wantAllow: true,
 		},
 		{
 			name:      "vram below minimum fails",
-			pod:       makeGPUPod("p", 1, map[string]string{api.AnnotationMinVRAMGB: "25"}),
+			pod:       makeGPUPod("p", 1, map[string]string{kube.AnnotationMinVRAMGB: "25"}),
 			node:      l4OD,
 			wantAllow: false,
 		},
 		{
 			name:      "model allowlist match case-insensitive",
-			pod:       makeGPUPod("p", 1, map[string]string{api.AnnotationGPUModels: "a100,h100"}),
+			pod:       makeGPUPod("p", 1, map[string]string{kube.AnnotationGPUModels: "a100,h100"}),
 			node:      a100NVLink,
 			wantAllow: true,
 		},
 		{
 			name:      "model allowlist mismatch",
-			pod:       makeGPUPod("p", 1, map[string]string{api.AnnotationGPUModels: "A100,H100"}),
+			pod:       makeGPUPod("p", 1, map[string]string{kube.AnnotationGPUModels: "A100,H100"}),
 			node:      l4OD,
 			wantAllow: false,
 		},
 		{
 			name:      "topology nvlink accepts nvswitch",
-			pod:       makeGPUPod("p", 4, map[string]string{api.AnnotationTopology: "nvlink"}),
+			pod:       makeGPUPod("p", 4, map[string]string{kube.AnnotationTopology: "nvlink"}),
 			node:      h100NVSwitch,
 			wantAllow: true,
 		},
 		{
 			name:      "topology nvlink rejects pcie",
-			pod:       makeGPUPod("p", 4, map[string]string{api.AnnotationTopology: "nvlink"}),
+			pod:       makeGPUPod("p", 4, map[string]string{kube.AnnotationTopology: "nvlink"}),
 			node:      l4OD,
 			wantAllow: false,
 		},
 		{
 			name:      "topology nvswitch rejects nvlink",
-			pod:       makeGPUPod("p", 4, map[string]string{api.AnnotationTopology: "nvswitch"}),
+			pod:       makeGPUPod("p", 4, map[string]string{kube.AnnotationTopology: "nvswitch"}),
 			node:      a100NVLink,
 			wantAllow: false,
 		},
@@ -219,19 +219,19 @@ func TestFilter(t *testing.T) {
 		},
 		{
 			name:      "spot-policy required accepts spot",
-			pod:       makeGPUPod("p", 1, map[string]string{api.AnnotationSpotPolicy: "required"}),
+			pod:       makeGPUPod("p", 1, map[string]string{kube.AnnotationSpotPolicy: "required"}),
 			node:      l4Spot,
 			wantAllow: true,
 		},
 		{
 			name:      "spot-policy required rejects on-demand",
-			pod:       makeGPUPod("p", 1, map[string]string{api.AnnotationSpotPolicy: "required"}),
+			pod:       makeGPUPod("p", 1, map[string]string{kube.AnnotationSpotPolicy: "required"}),
 			node:      l4OD,
 			wantAllow: false,
 		},
 		{
 			name:      "spot-policy preferred accepts both spot and on-demand",
-			pod:       makeGPUPod("p", 1, map[string]string{api.AnnotationSpotPolicy: "preferred"}),
+			pod:       makeGPUPod("p", 1, map[string]string{kube.AnnotationSpotPolicy: "preferred"}),
 			node:      l4Spot,
 			wantAllow: true,
 		},
@@ -289,10 +289,10 @@ func TestScoreAndNormalize(t *testing.T) {
 		pl := newTestPlugin(t, n1, n2, n3)
 
 		pod := makeGPUPod("llama-8b-api", 1, map[string]string{
-			api.AnnotationMinVRAMGB:   "24",
-			api.AnnotationTopology:    "any",
-			api.AnnotationSpotPolicy:  "preferred",
-			api.AnnotationCostProfile: "cheapest",
+			kube.AnnotationMinVRAMGB:   "24",
+			kube.AnnotationTopology:    "any",
+			kube.AnnotationSpotPolicy:  "preferred",
+			kube.AnnotationCostProfile: "cheapest",
 		})
 
 		got := runScoreCycle(t, pl, pod, []string{"gpu-l4-spot-1", "gpu-l4-od-1", "gpu-h100-od-1"})
@@ -313,8 +313,8 @@ func TestScoreAndNormalize(t *testing.T) {
 		pl := newTestPlugin(t, n1, n2)
 
 		pod := makeGPUPod("replica-2", 1, map[string]string{
-			api.AnnotationSpotPolicy:  "preferred",
-			api.AnnotationCostProfile: "cheapest",
+			kube.AnnotationSpotPolicy:  "preferred",
+			kube.AnnotationCostProfile: "cheapest",
 		})
 
 		got := runScoreCycle(t, pl, pod, []string{"gpu-l4-spot-1", "gpu-l4-spot-2"})
@@ -340,9 +340,9 @@ func TestScoreAndNormalize(t *testing.T) {
 		pl := newTestPlugin(t, a100, h100)
 
 		perfPod := makeGPUPod("llama-70b-perf", 4, map[string]string{
-			api.AnnotationMinVRAMGB:   "80",
-			api.AnnotationTopology:    "nvlink",
-			api.AnnotationCostProfile: "performance",
+			kube.AnnotationMinVRAMGB:   "80",
+			kube.AnnotationTopology:    "nvlink",
+			kube.AnnotationCostProfile: "performance",
 		})
 		perfScores := runScoreCycle(t, pl, perfPod, []string{"gpu-a100-od-1", "gpu-h100-od-1"})
 		if perfScores["gpu-h100-od-1"] <= perfScores["gpu-a100-od-1"] {
@@ -350,9 +350,9 @@ func TestScoreAndNormalize(t *testing.T) {
 		}
 
 		cheapPod := makeGPUPod("llama-70b-cheap", 4, map[string]string{
-			api.AnnotationMinVRAMGB:   "80",
-			api.AnnotationTopology:    "nvlink",
-			api.AnnotationCostProfile: "cheapest",
+			kube.AnnotationMinVRAMGB:   "80",
+			kube.AnnotationTopology:    "nvlink",
+			kube.AnnotationCostProfile: "cheapest",
 		})
 		cheapScores := runScoreCycle(t, pl, cheapPod, []string{"gpu-a100-od-1", "gpu-h100-od-1"})
 		if cheapScores["gpu-a100-od-1"] <= cheapScores["gpu-h100-od-1"] {
@@ -370,7 +370,7 @@ func TestScoreAndNormalize(t *testing.T) {
 			nodes[i] = makeGPUNode(name, "L4", 24, "pcie", "on-demand", fmt.Sprintf("%.2f", 0.50+float64(i)*0.05), 4, int64(i%4))
 		}
 		pl := newTestPlugin(t, nodes...)
-		pod := makeGPUPod("concurrent-pod", 1, map[string]string{api.AnnotationCostProfile: "balanced"})
+		pod := makeGPUPod("concurrent-pod", 1, map[string]string{kube.AnnotationCostProfile: "balanced"})
 
 		ctx := context.Background()
 		state := framework.NewCycleState()

@@ -1,4 +1,4 @@
-package rebalancer
+package rebalance
 
 import (
 	"context"
@@ -17,38 +17,36 @@ import (
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
-	appslisters "k8s.io/client-go/listers/apps/v1"
-	corelisters "k8s.io/client-go/listers/core/v1"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/events"
 
-	"gsched/pkg/api"
+	"gsched/internal/kube"
 )
 
-func newTestRunner(cfg Config, now time.Time, client *fake.Clientset, snap ClusterSnapshot) (*Runner, *events.FakeRecorder) {
-	nodeIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-	for _, n := range snap.Nodes {
-		_ = nodeIdx.Add(n)
-	}
-	podIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
-	for _, p := range snap.Pods {
-		_ = podIdx.Add(p)
-	}
-	rsIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
-	for _, rs := range snap.ReplicaSets {
-		_ = rsIdx.Add(rs)
-	}
+type staticSnapshotProvider struct {
+	snap ClusterSnapshot
+}
 
+func (s staticSnapshotProvider) Snapshot() (ClusterSnapshot, error) {
+	return s.snap, nil
+}
+
+func (s staticSnapshotProvider) Synced() []cache.InformerSynced {
+	return nil
+}
+
+func newTestRunner(cfg Config, now time.Time, client *fake.Clientset, snap ClusterSnapshot) (*Runner, *events.FakeRecorder) {
+	if cfg.EvaluatorFactory == nil {
+		cfg.EvaluatorFactory = testEvaluatorFactory(nil)
+	}
 	recorder := events.NewFakeRecorder(10)
 	return &Runner{
-		cfg:        cfg,
-		client:     client,
-		nodeLister: corelisters.NewNodeLister(nodeIdx),
-		podLister:  corelisters.NewPodLister(podIdx),
-		rsLister:   appslisters.NewReplicaSetLister(rsIdx),
-		recorder:   recorder,
-		now:        func() time.Time { return now },
+		cfg:      cfg,
+		client:   client,
+		observer: staticSnapshotProvider{snap: snap},
+		recorder: recorder,
+		now:      func() time.Time { return now },
 	}, recorder
 }
 
@@ -65,9 +63,9 @@ func countEvictionActions(actions []k8stesting.Action) int {
 func TestRunnerRunOnce(t *testing.T) {
 	now := time.Date(2026, 11, 25, 17, 0, 0, 0, time.UTC)
 	spotPrefs := map[string]string{
-		api.AnnotationMinVRAMGB:   "24",
-		api.AnnotationSpotPolicy:  "preferred",
-		api.AnnotationCostProfile: "cheapest",
+		kube.AnnotationMinVRAMGB:   "24",
+		kube.AnnotationSpotPolicy:  "preferred",
+		kube.AnnotationCostProfile: "cheapest",
 	}
 
 	makeSnap := func() ClusterSnapshot {
@@ -357,9 +355,9 @@ func TestStartFromEnvSingleton(t *testing.T) {
 func TestRunnerLeaderElection(t *testing.T) {
 	now := time.Date(2026, 11, 25, 17, 0, 0, 0, time.UTC)
 	spotPrefs := map[string]string{
-		api.AnnotationMinVRAMGB:   "24",
-		api.AnnotationSpotPolicy:  "preferred",
-		api.AnnotationCostProfile: "cheapest",
+		kube.AnnotationMinVRAMGB:   "24",
+		kube.AnnotationSpotPolicy:  "preferred",
+		kube.AnnotationCostProfile: "cheapest",
 	}
 	snap := ClusterSnapshot{
 		Nodes: []*v1.Node{

@@ -15,6 +15,7 @@ import (
 type ClusterObserver struct {
 	podLister         corelisters.PodLister
 	nodeLister        corelisters.NodeLister
+	deployLister      appslisters.DeploymentLister
 	rsLister          appslisters.ReplicaSetLister
 	svcLister         corelisters.ServiceLister
 	rcLister          corelisters.ReplicationControllerLister
@@ -35,6 +36,7 @@ type ClusterObserver struct {
 func NewClusterObserver(informerFactory informers.SharedInformerFactory) *ClusterObserver {
 	podInformer := informerFactory.Core().V1().Pods()
 	nodeInformer := informerFactory.Core().V1().Nodes()
+	deployInformer := informerFactory.Apps().V1().Deployments()
 	rsInformer := informerFactory.Apps().V1().ReplicaSets()
 	svcInformer := informerFactory.Core().V1().Services()
 	rcInformer := informerFactory.Core().V1().ReplicationControllers()
@@ -51,6 +53,7 @@ func NewClusterObserver(informerFactory informers.SharedInformerFactory) *Cluste
 	return &ClusterObserver{
 		podLister:         podInformer.Lister(),
 		nodeLister:        nodeInformer.Lister(),
+		deployLister:      deployInformer.Lister(),
 		rsLister:          rsInformer.Lister(),
 		svcLister:         svcInformer.Lister(),
 		rcLister:          rcInformer.Lister(),
@@ -66,6 +69,7 @@ func NewClusterObserver(informerFactory informers.SharedInformerFactory) *Cluste
 		synced: []cache.InformerSynced{
 			podInformer.Informer().HasSynced,
 			nodeInformer.Informer().HasSynced,
+			deployInformer.Informer().HasSynced,
 			rsInformer.Informer().HasSynced,
 			svcInformer.Informer().HasSynced,
 			rcInformer.Informer().HasSynced,
@@ -103,6 +107,11 @@ func (o *ClusterObserver) Snapshot() (ClusterSnapshot, error) {
 	if o.podLister != nil {
 		if snap.Pods, err = o.podLister.List(labels.Everything()); err != nil {
 			return snap, fmt.Errorf("listing pods: %w", err)
+		}
+	}
+	if o.deployLister != nil {
+		if snap.Deployments, err = o.deployLister.List(labels.Everything()); err != nil {
+			return snap, fmt.Errorf("listing deployments: %w", err)
 		}
 	}
 	if o.rsLister != nil {

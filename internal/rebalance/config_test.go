@@ -14,6 +14,7 @@ func TestConfigFromEnv(t *testing.T) {
 		if cfg.Enabled || cfg.SchedulerName != "gsched" || cfg.Interval != 10*time.Minute ||
 			cfg.MinSavingsPercent != 20 || cfg.MinPodAge != 5*time.Minute ||
 			cfg.MaxEvictionsPercent != 4 || cfg.Cooldown != 15*time.Minute ||
+			cfg.RecoveryTimeout != 15*time.Minute ||
 			cfg.PendingGracePeriod != 10*time.Minute ||
 			!cfg.DefragmentSingleGPU || cfg.DryRun ||
 			!cfg.LeaderElect || cfg.LeaseNamespace != "kube-system" ||
@@ -31,6 +32,7 @@ func TestConfigFromEnv(t *testing.T) {
 			EnvMinPodAge:           "0s",
 			EnvMaxEvictionsPercent: "10",
 			EnvCooldown:            "30s",
+			EnvRecoveryTimeout:     "20m",
 			EnvPendingGracePeriod:  "5m",
 			EnvDefragmentSingleGPU: "false",
 			EnvDryRun:              "true",
@@ -48,7 +50,8 @@ func TestConfigFromEnv(t *testing.T) {
 		}
 		if !cfg.Enabled || cfg.SchedulerName != "custom-gsched" || cfg.Interval != 3*time.Second ||
 			cfg.MinSavingsPercent != 15.5 || cfg.MinPodAge != 0 || cfg.MaxEvictionsPercent != 10 ||
-			cfg.Cooldown != 30*time.Second || cfg.PendingGracePeriod != 5*time.Minute ||
+			cfg.Cooldown != 30*time.Second || cfg.RecoveryTimeout != 20*time.Minute ||
+			cfg.PendingGracePeriod != 5*time.Minute ||
 			cfg.DefragmentSingleGPU || !cfg.DryRun ||
 			cfg.LeaderElect || cfg.LeaseNamespace != "gsched-system" ||
 			cfg.LeaseName != "custom-lease" || cfg.LeaderIdentity != "gsched-replica-1" {
@@ -78,6 +81,8 @@ func TestConfigFromEnv(t *testing.T) {
 		{EnvMaxEvictionsPercent, "-1"},
 		{EnvMaxEvictionsPercent, "101"},
 		{EnvCooldown, "-10s"},
+		{EnvRecoveryTimeout, "0s"},
+		{EnvRecoveryTimeout, "-5m"},
 		{EnvPendingGracePeriod, "-1m"},
 		{EnvDefragmentSingleGPU, "nah"},
 		{EnvDryRun, "maybe"},

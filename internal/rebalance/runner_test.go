@@ -2,6 +2,7 @@ package rebalance
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -9,10 +10,12 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -22,30 +25,31 @@ import (
 	"gsched/internal/kube"
 )
 
-type staticSnapshotProvider struct {
+type mutableSnapshotProvider struct {
 	snap ClusterSnapshot
 }
 
-func (s staticSnapshotProvider) Snapshot() (ClusterSnapshot, error) {
+func (s *mutableSnapshotProvider) Snapshot() (ClusterSnapshot, error) {
 	return s.snap, nil
 }
 
-func (s staticSnapshotProvider) Synced() []cache.InformerSynced {
+func (s *mutableSnapshotProvider) Synced() []cache.InformerSynced {
 	return nil
 }
 
-func newTestRunner(cfg Config, now time.Time, client *fake.Clientset, snap ClusterSnapshot) (*Runner, *events.FakeRecorder) {
+func newTestRunner(cfg Config, now time.Time, client *fake.Clientset, snap ClusterSnapshot) (*Runner, *mutableSnapshotProvider, *events.FakeRecorder) {
 	if cfg.EvaluatorFactory == nil {
 		cfg.EvaluatorFactory = testEvaluatorFactory(nil)
 	}
+	obs := &mutableSnapshotProvider{snap: snap}
 	recorder := events.NewFakeRecorder(10)
 	return &Runner{
 		cfg:      cfg,
 		client:   client,
-		observer: staticSnapshotProvider{snap: snap},
+		observer: obs,
 		recorder: recorder,
 		now:      func() time.Time { return now },
-	}, recorder
+	}, obs, recorder
 }
 
 func countEvictionActions(actions []k8stesting.Action) int {
@@ -56,6 +60,50 @@ func countEvictionActions(actions []k8stesting.Action) int {
 		}
 	}
 	return n
+}
+
+func readPersistedState(t *testing.T, client *fake.Clientset, name string) RebalanceState {
+	t.Helper()
+	cm, err := client.CoreV1().ConfigMaps("kube-system").Get(context.Background(), name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("getting state ConfigMap %s: %v", name, err)
+	}
+	var st RebalanceState
+	if err := json.Unmarshal([]byte(cm.Data[stateDataKey]), &st); err != nil {
+		t.Fatalf("decoding state.json: %v (raw=%q)", err, cm.Data[stateDataKey])
+	}
+	return st
+}
+
+func testDeployment(name string, uid types.UID, generation, observedGen int64, desired, ready, available, updated int32) *appsv1.Deployment {
+	return &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       name,
+			Namespace:  "default",
+			UID:        uid,
+			Generation: generation,
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: &desired,
+		},
+		Status: appsv1.DeploymentStatus{
+			ObservedGeneration: observedGen,
+			ReadyReplicas:      ready,
+			AvailableReplicas:  available,
+			UpdatedReplicas:    updated,
+		},
+	}
+}
+
+func testOwnedRS(name, deployName string, deployUID types.UID, replicas, ready int32) *appsv1.ReplicaSet {
+	rs := testRS(name, replicas, ready)
+	rs.UID = types.UID("uid-" + name)
+	rs.Generation = 1
+	rs.Status.ObservedGeneration = 1
+	rs.OwnerReferences = []metav1.OwnerReference{
+		{Kind: "Deployment", Name: deployName, UID: deployUID},
+	}
+	return rs
 }
 
 func TestRunnerRunOnce(t *testing.T) {
@@ -72,11 +120,26 @@ func TestRunnerRunOnce(t *testing.T) {
 				testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 4),
 				testNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.28", 4),
 			},
-			ReplicaSets: []*appsv1.ReplicaSet{testRS("llama-8b-rs", 2, 2)},
+			Deployments: []*appsv1.Deployment{
+				testDeployment("llama-8b", "deploy-uid-1", 3, 3, 2, 2, 2, 2),
+			},
+			ReplicaSets: []*appsv1.ReplicaSet{
+				testOwnedRS("llama-8b-rs", "llama-8b", "deploy-uid-1", 2, 2),
+			},
 			Pods: []*v1.Pod{
 				testPod("llama-8b-1", "gpu-l4-od-1", "llama-8b-rs", 1, 10*time.Minute, now, spotPrefs),
+				testPod("llama-8b-2", "gpu-l4-spot-2", "llama-8b-rs", 1, 10*time.Minute, now, spotPrefs),
 			},
 		}
+	}
+
+	allowEviction := func(client *fake.Clientset) {
+		client.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if action.GetSubresource() == "eviction" {
+				return true, nil, nil
+			}
+			return false, nil, nil
+		})
 	}
 
 	t.Run("dry-run emits event without calling Eviction API or writing state ConfigMap", func(t *testing.T) {
@@ -85,7 +148,7 @@ func TestRunnerRunOnce(t *testing.T) {
 		cfg.DryRun = true
 
 		client := fake.NewSimpleClientset()
-		runner, rec := newTestRunner(cfg, now, client, makeSnap())
+		runner, _, rec := newTestRunner(cfg, now, client, makeSnap())
 
 		if err := runner.RunOnce(context.Background()); err != nil {
 			t.Fatalf("RunOnce() error: %v", err)
@@ -98,116 +161,356 @@ func TestRunnerRunOnce(t *testing.T) {
 		}
 		select {
 		case evt := <-rec.Events:
-			if evt == "" {
-				t.Fatalf("expected non-empty dry-run event")
+			if !strings.Contains(evt, "RebalanceDryRun") {
+				t.Fatalf("expected RebalanceDryRun event, got %q", evt)
 			}
 		default:
 			t.Fatalf("expected RebalanceDryRun event")
 		}
 	})
 
-	t.Run("live mode calls policy/v1 Eviction, persists state ConfigMap, and enforces cooldown", func(t *testing.T) {
+	t.Run("persists Prepared before UID-preconditioned Evict, transitions to WaitingRecovery, and enforces recovery then cooldown", func(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.Enabled = true
+		cfg.Cooldown = 15 * time.Minute
+		cfg.RecoveryTimeout = 10 * time.Minute
 
+		var order []string
+		var evictedUID types.UID
 		client := fake.NewSimpleClientset()
+		client.PrependReactor("create", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			cm := action.(k8stesting.CreateAction).GetObject().(*v1.ConfigMap)
+			var st RebalanceState
+			_ = json.Unmarshal([]byte(cm.Data[stateDataKey]), &st)
+			if st.Active != nil {
+				order = append(order, "cm-create:"+string(st.Active.Phase))
+			}
+			return false, nil, nil
+		})
+		client.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			cm := action.(k8stesting.UpdateAction).GetObject().(*v1.ConfigMap)
+			var st RebalanceState
+			_ = json.Unmarshal([]byte(cm.Data[stateDataKey]), &st)
+			if st.Active != nil {
+				order = append(order, "cm-update:"+string(st.Active.Phase))
+			} else {
+				order = append(order, "cm-update:idle")
+			}
+			return false, nil, nil
+		})
 		client.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
 			if action.GetSubresource() == "eviction" {
+				ev := action.(k8stesting.CreateAction).GetObject().(*policyv1.Eviction)
+				if ev.DeleteOptions != nil && ev.DeleteOptions.Preconditions != nil && ev.DeleteOptions.Preconditions.UID != nil {
+					evictedUID = *ev.DeleteOptions.Preconditions.UID
+				}
+				order = append(order, "evict")
 				return true, nil, nil
 			}
 			return false, nil, nil
 		})
-		runner, rec := newTestRunner(cfg, now, client, makeSnap())
 
+		runner, obs, rec := newTestRunner(cfg, now, client, makeSnap())
 		if err := runner.RunOnce(context.Background()); err != nil {
 			t.Fatalf("RunOnce() error: %v", err)
 		}
-		if got := countEvictionActions(client.Actions()); got != 1 {
-			t.Fatalf("expected 1 Eviction action, got %d", got)
+
+		wantOrder := []string{"cm-create:Prepared", "evict", "cm-update:WaitingRecovery"}
+		if strings.Join(order, ",") != strings.Join(wantOrder, ",") {
+			t.Fatalf("write/evict order = %v, want %v", order, wantOrder)
 		}
-		cm, err := client.CoreV1().ConfigMaps("kube-system").Get(context.Background(), "gsched-rebalancer-state", metav1.GetOptions{})
-		if err != nil {
-			t.Fatalf("expected state ConfigMap to be created: %v", err)
+		if evictedUID != "uid-llama-8b-1" {
+			t.Fatalf("expected eviction Preconditions.UID=uid-llama-8b-1, got %q", evictedUID)
 		}
-		if got, want := cm.Data[stateKeyLastRebalanced], now.UTC().Format(time.RFC3339); got != want {
-			t.Fatalf("expected lastRebalanced=%q, got %q", want, got)
+		st := readPersistedState(t, client, "gsched-rebalancer-state")
+		if st.Active == nil || st.Active.Phase != PhaseWaitingRecovery || st.Active.Workload.Kind != "Deployment" || st.Active.WorkloadGeneration != 3 {
+			t.Fatalf("unexpected active operation: %+v", st.Active)
 		}
 		select {
-		case <-rec.Events:
+		case evt := <-rec.Events:
+			if !strings.Contains(evt, "RebalanceEvicted") {
+				t.Fatalf("expected RebalanceEvicted event, got %q", evt)
+			}
 		default:
 			t.Fatalf("expected RebalanceEvicted event")
 		}
 
-		// Immediate second run should be blocked by cluster-wide cooldown.
+		// Even if Deployment status is momentarily stale (still reporting 2/2) after fast pod deletion,
+		// having only 1 Ready live pod in snap.Pods must keep the operation in WaitingRecovery.
+		t1 := now.Add(1 * time.Minute)
+		runner.now = func() time.Time { return t1 }
+		obs.snap.Pods = []*v1.Pod{
+			testPod("llama-8b-2", "gpu-l4-spot-2", "llama-8b-rs", 1, 11*time.Minute, t1, spotPrefs),
+		}
 		if err := runner.RunOnce(context.Background()); err != nil {
-			t.Fatalf("second RunOnce() error: %v", err)
+			t.Fatalf("RunOnce() during stale Deployment status error: %v", err)
+		}
+		st = readPersistedState(t, client, "gsched-rebalancer-state")
+		if st.Active == nil || st.Active.Phase != PhaseWaitingRecovery {
+			t.Fatalf("expected WaitingRecovery while only 1 live pod is Ready despite stale Deployment status, got %+v", st.Active)
+		}
+
+		// While replacement is starting (original pod gone, Deployment 1/2 available), stays WaitingRecovery.
+		t2 := now.Add(2 * time.Minute)
+		runner.now = func() time.Time { return t2 }
+		obs.snap.Pods = []*v1.Pod{
+			testPod("llama-8b-2", "gpu-l4-spot-2", "llama-8b-rs", 1, 12*time.Minute, t2, spotPrefs),
+			testPod("llama-8b-replacement", "gpu-l4-spot-2", "llama-8b-rs", 1, 1*time.Minute, t2, spotPrefs),
+		}
+		obs.snap.Deployments = []*appsv1.Deployment{
+			testDeployment("llama-8b", "deploy-uid-1", 3, 3, 2, 1, 1, 2),
+		}
+		if err := runner.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() during recovery error: %v", err)
 		}
 		if got := countEvictionActions(client.Actions()); got != 1 {
-			t.Fatalf("expected cooldown to block second eviction, got %d evictions", got)
+			t.Fatalf("expected no new eviction while WaitingRecovery, got %d", got)
+		}
+		st = readPersistedState(t, client, "gsched-rebalancer-state")
+		if st.Active == nil || st.Active.Phase != PhaseWaitingRecovery {
+			t.Fatalf("expected operation to remain WaitingRecovery, got %+v", st.Active)
+		}
+
+		// Once live pods are Ready AND Deployment ObservedGeneration & Available/Ready replicas catch up,
+		// operation completes and sets cooldown.
+		t4 := now.Add(4 * time.Minute)
+		runner.now = func() time.Time { return t4 }
+		obs.snap.Deployments = []*appsv1.Deployment{
+			testDeployment("llama-8b", "deploy-uid-1", 3, 3, 2, 2, 2, 2),
+		}
+		if err := runner.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() on recovery error: %v", err)
+		}
+		st = readPersistedState(t, client, "gsched-rebalancer-state")
+		if st.Active != nil {
+			t.Fatalf("expected Active cleared after recovery, got %+v", st.Active)
+		}
+		if st.NextEligibleAt == nil || !st.NextEligibleAt.Time.Equal(t4.Add(15*time.Minute)) {
+			t.Fatalf("expected NextEligibleAt=%s, got %+v", t4.Add(15*time.Minute), st.NextEligibleAt)
+		}
+
+		// Cooldown blocks a fresh Runner (simulating failover) at t4+5m.
+		runner2, _, _ := newTestRunner(cfg, t4.Add(5*time.Minute), client, makeSnap())
+		if err := runner2.RunOnce(context.Background()); err != nil {
+			t.Fatalf("runner2 RunOnce() during cooldown error: %v", err)
+		}
+		if got := countEvictionActions(client.Actions()); got != 1 {
+			t.Fatalf("expected cooldown to block runner2, got %d evictions", got)
+		}
+
+		// After cooldown elapses (t4+16m), runner2 can start a new operation.
+		runner2.now = func() time.Time { return t4.Add(16 * time.Minute) }
+		if err := runner2.RunOnce(context.Background()); err != nil {
+			t.Fatalf("runner2 RunOnce() after cooldown error: %v", err)
+		}
+		if got := countEvictionActions(client.Actions()); got != 2 {
+			t.Fatalf("expected second eviction after cooldown, got %d", got)
 		}
 	})
 
-	t.Run("persists cooldown across Runner restarts and failovers via ConfigMap", func(t *testing.T) {
+	t.Run("reconciles Prepared crash when original pod still running by clearing Active without cooldown", func(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.Enabled = true
 		cfg.Cooldown = 15 * time.Minute
 
 		client := fake.NewSimpleClientset()
-		client.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
-			if action.GetSubresource() == "eviction" {
-				return true, nil, nil
+		store := newStateStore(client, cfg.LeaseNamespace, cfg.LeaseName)
+		rec := &stateRecord{
+			state: RebalanceState{
+				Version: stateSchemaVersion,
+				Active: &RebalanceOperation{
+					ID:                 "move-crash1",
+					Phase:              PhasePrepared,
+					Workload:           ObjectIdentity{Kind: "Deployment", Namespace: "default", Name: "llama-8b", UID: "deploy-uid-1"},
+					Pod:                ObjectIdentity{Kind: "Pod", Namespace: "default", Name: "llama-8b-1", UID: "uid-llama-8b-1"},
+					WorkloadGeneration: 3,
+					DesiredReplicas:    2,
+					CreatedAt:          metav1.NewTime(now),
+					DeadlineAt:         metav1.NewTime(now.Add(10 * time.Minute)),
+				},
+			},
+		}
+		if err := store.save(context.Background(), rec); err != nil {
+			t.Fatalf("seeding Prepared state: %v", err)
+		}
+
+		runner, _, _ := newTestRunner(cfg, now.Add(1*time.Minute), client, makeSnap())
+		if err := runner.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() error: %v", err)
+		}
+		if got := countEvictionActions(client.Actions()); got != 0 {
+			t.Fatalf("expected no blind retry eviction when reconciling Prepared, got %d", got)
+		}
+		st := readPersistedState(t, client, "gsched-rebalancer-state")
+		if st.Active != nil || st.NextEligibleAt != nil {
+			t.Fatalf("expected Active and NextEligibleAt cleared, got %+v", st)
+		}
+	})
+
+	t.Run("reconciles Prepared crash when original pod is terminating into WaitingRecovery", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Enabled = true
+
+		client := fake.NewSimpleClientset()
+		store := newStateStore(client, cfg.LeaseNamespace, cfg.LeaseName)
+		rec := &stateRecord{
+			state: RebalanceState{
+				Version: stateSchemaVersion,
+				Active: &RebalanceOperation{
+					ID:                 "move-crash2",
+					Phase:              PhasePrepared,
+					Workload:           ObjectIdentity{Kind: "Deployment", Namespace: "default", Name: "llama-8b", UID: "deploy-uid-1"},
+					Pod:                ObjectIdentity{Kind: "Pod", Namespace: "default", Name: "llama-8b-1", UID: "uid-llama-8b-1"},
+					WorkloadGeneration: 3,
+					DesiredReplicas:    2,
+					CreatedAt:          metav1.NewTime(now),
+					DeadlineAt:         metav1.NewTime(now.Add(10 * time.Minute)),
+				},
+			},
+		}
+		if err := store.save(context.Background(), rec); err != nil {
+			t.Fatalf("seeding Prepared state: %v", err)
+		}
+
+		snap := makeSnap()
+		delTime := metav1.NewTime(now.Add(10 * time.Second))
+		snap.Pods[0].DeletionTimestamp = &delTime
+
+		runner, _, _ := newTestRunner(cfg, now.Add(1*time.Minute), client, snap)
+		if err := runner.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() error: %v", err)
+		}
+		st := readPersistedState(t, client, "gsched-rebalancer-state")
+		if st.Active == nil || st.Active.Phase != PhaseWaitingRecovery {
+			t.Fatalf("expected Prepared -> WaitingRecovery, got %+v", st.Active)
+		}
+	})
+
+	t.Run("discards timed-out WaitingRecovery operation, emits warning, and applies cooldown", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Enabled = true
+		cfg.Cooldown = 15 * time.Minute
+
+		client := fake.NewSimpleClientset()
+		store := newStateStore(client, cfg.LeaseNamespace, cfg.LeaseName)
+		rec := &stateRecord{
+			state: RebalanceState{
+				Version: stateSchemaVersion,
+				Active: &RebalanceOperation{
+					ID:                 "move-timeout",
+					Phase:              PhaseWaitingRecovery,
+					Workload:           ObjectIdentity{Kind: "Deployment", Namespace: "default", Name: "llama-8b", UID: "deploy-uid-1"},
+					Pod:                ObjectIdentity{Kind: "Pod", Namespace: "default", Name: "llama-8b-1", UID: "uid-llama-8b-1"},
+					WorkloadGeneration: 3,
+					DesiredReplicas:    2,
+					CreatedAt:          metav1.NewTime(now),
+					DeadlineAt:         metav1.NewTime(now.Add(10 * time.Minute)),
+				},
+			},
+		}
+		if err := store.save(context.Background(), rec); err != nil {
+			t.Fatalf("seeding WaitingRecovery state: %v", err)
+		}
+
+		snap := makeSnap()
+		snap.Pods = nil // original pod gone, replacement stuck unready
+		snap.Deployments = []*appsv1.Deployment{
+			testDeployment("llama-8b", "deploy-uid-1", 3, 3, 2, 1, 1, 2),
+		}
+
+		tLate := now.Add(11 * time.Minute)
+		runner, _, recorder := newTestRunner(cfg, tLate, client, snap)
+		if err := runner.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() error: %v", err)
+		}
+		st := readPersistedState(t, client, "gsched-rebalancer-state")
+		if st.Active != nil {
+			t.Fatalf("expected timed-out Active operation to be discarded, got %+v", st.Active)
+		}
+		if st.NextEligibleAt == nil || !st.NextEligibleAt.Time.Equal(tLate.Add(15*time.Minute)) {
+			t.Fatalf("expected cooldown set after timeout, got %+v", st.NextEligibleAt)
+		}
+		select {
+		case evt := <-recorder.Events:
+			if !strings.Contains(evt, "RebalanceRecoveryTimeout") {
+				t.Fatalf("expected RebalanceRecoveryTimeout event, got %q", evt)
 			}
-			return false, nil, nil
+		default:
+			t.Fatalf("expected RebalanceRecoveryTimeout warning event")
+		}
+	})
+
+	t.Run("discards active operation and applies cooldown when workload generation changes", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Enabled = true
+		cfg.Cooldown = 10 * time.Minute
+
+		client := fake.NewSimpleClientset()
+		store := newStateStore(client, cfg.LeaseNamespace, cfg.LeaseName)
+		rec := &stateRecord{
+			state: RebalanceState{
+				Version: stateSchemaVersion,
+				Active: &RebalanceOperation{
+					ID:                 "move-gen",
+					Phase:              PhaseWaitingRecovery,
+					Workload:           ObjectIdentity{Kind: "Deployment", Namespace: "default", Name: "llama-8b", UID: "deploy-uid-1"},
+					Pod:                ObjectIdentity{Kind: "Pod", Namespace: "default", Name: "llama-8b-1", UID: "uid-llama-8b-1"},
+					WorkloadGeneration: 3,
+					DesiredReplicas:    2,
+					CreatedAt:          metav1.NewTime(now),
+					DeadlineAt:         metav1.NewTime(now.Add(10 * time.Minute)),
+				},
+			},
+		}
+		if err := store.save(context.Background(), rec); err != nil {
+			t.Fatalf("seeding WaitingRecovery state: %v", err)
+		}
+
+		snap := makeSnap()
+		snap.Deployments = []*appsv1.Deployment{
+			testDeployment("llama-8b", "deploy-uid-1", 4, 4, 2, 1, 1, 1),
+		}
+
+		t2 := now.Add(2 * time.Minute)
+		runner, _, _ := newTestRunner(cfg, t2, client, snap)
+		if err := runner.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() error: %v", err)
+		}
+		st := readPersistedState(t, client, "gsched-rebalancer-state")
+		if st.Active != nil || st.NextEligibleAt == nil {
+			t.Fatalf("expected Active discarded and cooldown set on generation change, got %+v", st)
+		}
+	})
+
+	t.Run("fails closed without evicting when Prepared state write hits ResourceVersion conflict", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Enabled = true
+
+		client := fake.NewSimpleClientset()
+		allowEviction(client)
+		client.PrependReactor("create", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "configmaps"}, "gsched-rebalancer-state", nil)
 		})
 
-		// Runner 1 evicts at t0 and persists lastRebalanced to ConfigMap.
-		runner1, _ := newTestRunner(cfg, now, client, makeSnap())
-		if err := runner1.RunOnce(context.Background()); err != nil {
-			t.Fatalf("runner1 RunOnce() error: %v", err)
+		runner, _, _ := newTestRunner(cfg, now, client, makeSnap())
+		if err := runner.RunOnce(context.Background()); err == nil {
+			t.Fatalf("expected error on state ConfigMap conflict")
 		}
-		if got := countEvictionActions(client.Actions()); got != 1 {
-			t.Fatalf("expected 1 eviction from runner1, got %d", got)
-		}
-
-		// Fresh Runner 2 (simulating restart/failover with empty in-memory state) at t0+5m must skip.
-		t5 := now.Add(5 * time.Minute)
-		runner2, _ := newTestRunner(cfg, t5, client, makeSnap())
-		if err := runner2.RunOnce(context.Background()); err != nil {
-			t.Fatalf("runner2 RunOnce() at t+5m error: %v", err)
-		}
-		if got := countEvictionActions(client.Actions()); got != 1 {
-			t.Fatalf("expected persisted ConfigMap cooldown to block runner2 at t+5m, got %d evictions", got)
-		}
-
-		// Once Cooldown has elapsed (t0+16m), Runner 2 evicts and updates ConfigMap via Patch.
-		t16 := now.Add(16 * time.Minute)
-		runner2.now = func() time.Time { return t16 }
-		if err := runner2.RunOnce(context.Background()); err != nil {
-			t.Fatalf("runner2 RunOnce() at t+16m error: %v", err)
-		}
-		if got := countEvictionActions(client.Actions()); got != 2 {
-			t.Fatalf("expected runner2 to evict once cooldown elapsed, got %d evictions", got)
-		}
-		cm, err := client.CoreV1().ConfigMaps("kube-system").Get(context.Background(), "gsched-rebalancer-state", metav1.GetOptions{})
-		if err != nil {
-			t.Fatalf("reading updated state ConfigMap: %v", err)
-		}
-		if got, want := cm.Data[stateKeyLastRebalanced], t16.UTC().Format(time.RFC3339); got != want {
-			t.Fatalf("expected updated lastRebalanced=%q, got %q", want, got)
+		if got := countEvictionActions(client.Actions()); got != 0 {
+			t.Fatalf("expected 0 evictions when Prepared write fails, got %d", got)
 		}
 	})
 
 	t.Run("fails closed and skips rebalancing when state ConfigMap GET fails", func(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.Enabled = true
-		cfg.Cooldown = 15 * time.Minute
 
 		client := fake.NewSimpleClientset()
 		client.PrependReactor("get", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "gsched-rebalancer-state", nil)
 		})
 
-		runner, _ := newTestRunner(cfg, now, client, makeSnap())
+		runner, _, _ := newTestRunner(cfg, now, client, makeSnap())
 		if err := runner.RunOnce(context.Background()); err == nil {
 			t.Fatalf("expected RunOnce() to fail closed on state ConfigMap GET error")
 		}
@@ -216,9 +519,10 @@ func TestRunnerRunOnce(t *testing.T) {
 		}
 	})
 
-	t.Run("handles PDB 429 TooManyRequests gracefully without recording cooldown", func(t *testing.T) {
+	t.Run("handles PDB 429 TooManyRequests by clearing Active without recording cooldown", func(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.Enabled = true
+		cfg.Cooldown = 15 * time.Minute
 
 		client := fake.NewSimpleClientset()
 		client.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
@@ -228,24 +532,22 @@ func TestRunnerRunOnce(t *testing.T) {
 			return false, nil, nil
 		})
 
-		runner, _ := newTestRunner(cfg, now, client, makeSnap())
+		runner, _, _ := newTestRunner(cfg, now, client, makeSnap())
 		if err := runner.RunOnce(context.Background()); err != nil {
 			t.Fatalf("RunOnce() should handle 429 gracefully, got error: %v", err)
 		}
-		if !runner.getLastRebalanced().IsZero() {
-			t.Fatalf("expected no in-memory cooldown recorded on 429 PDB block")
-		}
-		if _, err := client.CoreV1().ConfigMaps("kube-system").Get(context.Background(), "gsched-rebalancer-state", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-			t.Fatalf("expected no state ConfigMap created on 429 PDB block, got err=%v", err)
+		st := readPersistedState(t, client, "gsched-rebalancer-state")
+		if st.Active != nil || st.NextEligibleAt != nil {
+			t.Fatalf("expected Active and NextEligibleAt nil after PDB 429, got %+v", st)
 		}
 	})
 
-	t.Run("stops eviction loop immediately when context is canceled", func(t *testing.T) {
+	t.Run("stops immediately when context is canceled", func(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.Enabled = true
 
 		client := fake.NewSimpleClientset()
-		runner, _ := newTestRunner(cfg, now, client, makeSnap())
+		runner, _, _ := newTestRunner(cfg, now, client, makeSnap())
 
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -254,51 +556,31 @@ func TestRunnerRunOnce(t *testing.T) {
 			t.Fatalf("RunOnce() error: %v", err)
 		}
 		if len(client.Actions()) != 0 {
-			t.Fatalf("expected 0 eviction calls on canceled context, got %d", len(client.Actions()))
+			t.Fatalf("expected 0 API calls on canceled context, got %d", len(client.Actions()))
 		}
 	})
 
-	t.Run("persists state ConfigMap when context is canceled mid-wave after an eviction", func(t *testing.T) {
+	t.Run("persists WaitingRecovery when context is canceled right after eviction succeeds", func(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.Enabled = true
-		cfg.MaxEvictionsPercent = 100
-
-		snap := ClusterSnapshot{
-			Nodes: []*v1.Node{
-				testNode("gpu-l4-od-1", "L4", 24, "pcie", "on-demand", "0.70", 8),
-				testNode("gpu-l4-spot-2", "L4", 24, "pcie", "spot", "0.28", 8),
-			},
-			ReplicaSets: []*appsv1.ReplicaSet{testRS("rs-a", 2, 2), testRS("rs-b", 2, 2)},
-			Pods: []*v1.Pod{
-				testPod("pod-a", "gpu-l4-od-1", "rs-a", 1, 10*time.Minute, now, spotPrefs),
-				testPod("pod-b", "gpu-l4-od-1", "rs-b", 1, 10*time.Minute, now, spotPrefs),
-			},
-		}
 
 		ctx, cancel := context.WithCancel(context.Background())
 		client := fake.NewSimpleClientset()
 		client.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
 			if action.GetSubresource() == "eviction" {
-				// Simulate lease loss / shutdown right after the first eviction succeeds.
 				cancel()
 				return true, nil, nil
 			}
 			return false, nil, nil
 		})
 
-		runner, _ := newTestRunner(cfg, now, client, snap)
+		runner, _, _ := newTestRunner(cfg, now, client, makeSnap())
 		if err := runner.RunOnce(ctx); err != nil {
 			t.Fatalf("RunOnce() error: %v", err)
 		}
-		if got := countEvictionActions(client.Actions()); got != 1 {
-			t.Fatalf("expected loop to stop after 1 eviction on context cancel, got %d", got)
-		}
-		cm, err := client.CoreV1().ConfigMaps("kube-system").Get(context.Background(), "gsched-rebalancer-state", metav1.GetOptions{})
-		if err != nil {
-			t.Fatalf("expected state ConfigMap to be persisted despite mid-wave cancel: %v", err)
-		}
-		if got, want := cm.Data[stateKeyLastRebalanced], now.UTC().Format(time.RFC3339); got != want {
-			t.Fatalf("expected lastRebalanced=%q, got %q", want, got)
+		st := readPersistedState(t, client, "gsched-rebalancer-state")
+		if st.Active == nil || st.Active.Phase != PhaseWaitingRecovery {
+			t.Fatalf("expected WaitingRecovery persisted despite post-eviction cancel, got %+v", st.Active)
 		}
 	})
 }
@@ -318,7 +600,7 @@ func TestNewRunnerValidation(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Enabled = true
 	client := fake.NewSimpleClientset()
-	obs := staticSnapshotProvider{}
+	obs := &mutableSnapshotProvider{}
 
 	if _, err := NewRunner(cfg, RunnerDeps{Observer: obs}); err == nil {
 		t.Fatalf("expected error when Client is nil")
@@ -411,9 +693,9 @@ func TestRunnerLeaderElection(t *testing.T) {
 		return cfg
 	}
 
-	runnerA, _ := newTestRunner(makeCfg("gsched-a"), now, evictClient, snap)
+	runnerA, _, _ := newTestRunner(makeCfg("gsched-a"), now, evictClient, snap)
 	runnerA.leaseClient = leaseClient
-	runnerB, _ := newTestRunner(makeCfg("gsched-b"), now, evictClient, snap)
+	runnerB, _, _ := newTestRunner(makeCfg("gsched-b"), now, evictClient, snap)
 	runnerB.leaseClient = leaseClient
 
 	ctxA, cancelA := context.WithCancel(context.Background())

@@ -106,14 +106,14 @@ func TestRebalancing(t *testing.T) {
 				t.Fatalf("expected single-replica solo-spillover to remain on gpu-l4-od-1, got %+v", soloList.Items)
 			}
 
-			// Verify cluster-wide cooldown state ConfigMap was persisted in kube-system.
+			// Verify cluster-wide operation & cooldown state ConfigMap was persisted in kube-system.
 			var stateCM v1.ConfigMap
 			if err := r.Get(ctx, "gsched-rebalancer-state", "kube-system", &stateCM); err != nil {
 				t.Fatalf("expected kube-system/gsched-rebalancer-state ConfigMap after eviction: %v", err)
 			}
-			rawTS := strings.TrimSpace(stateCM.Data["lastRebalanced"])
-			if _, err := time.Parse(time.RFC3339, rawTS); err != nil {
-				t.Fatalf("expected valid RFC3339 lastRebalanced in state ConfigMap, got %q: %v", rawTS, err)
+			rawState := strings.TrimSpace(stateCM.Data["state.json"])
+			if rawState == "" || !strings.Contains(rawState, `"version": 1`) {
+				t.Fatalf("expected valid state.json in state ConfigMap, got %q", rawState)
 			}
 			return ctx
 		}).

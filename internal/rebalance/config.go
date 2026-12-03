@@ -16,6 +16,7 @@ const (
 	EnvMinPodAge           = "GSCHED_MIN_POD_AGE"
 	EnvMaxEvictionsPercent = "GSCHED_MAX_EVICTIONS_PERCENT"
 	EnvCooldown            = "GSCHED_COOLDOWN"
+	EnvRecoveryTimeout     = "GSCHED_RECOVERY_TIMEOUT"
 	EnvPendingGracePeriod  = "GSCHED_PENDING_GRACE_PERIOD"
 	EnvDefragmentSingleGPU = "GSCHED_DEFRAGMENT_SINGLE_GPU"
 	EnvDryRun              = "GSCHED_DRY_RUN"
@@ -34,6 +35,7 @@ type Config struct {
 	MinPodAge           time.Duration
 	MaxEvictionsPercent int
 	Cooldown            time.Duration
+	RecoveryTimeout     time.Duration
 	PendingGracePeriod  time.Duration
 	DefragmentSingleGPU bool
 	DryRun              bool
@@ -60,6 +62,7 @@ func DefaultConfig() Config {
 		MinPodAge:           5 * time.Minute,
 		MaxEvictionsPercent: 4,
 		Cooldown:            15 * time.Minute,
+		RecoveryTimeout:     15 * time.Minute,
 		PendingGracePeriod:  10 * time.Minute,
 		DefragmentSingleGPU: true,
 		DryRun:              false,
@@ -132,6 +135,14 @@ func ConfigFromEnv(lookup func(string) (string, bool)) (Config, error) {
 			return cfg, fmt.Errorf("invalid %s=%q: must be a non-negative duration", EnvCooldown, v)
 		}
 		cfg.Cooldown = d
+	}
+
+	if v, ok := lookup(EnvRecoveryTimeout); ok && strings.TrimSpace(v) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil || d <= 0 {
+			return cfg, fmt.Errorf("invalid %s=%q: must be a positive duration", EnvRecoveryTimeout, v)
+		}
+		cfg.RecoveryTimeout = d
 	}
 
 	if v, ok := lookup(EnvPendingGracePeriod); ok && strings.TrimSpace(v) != "" {

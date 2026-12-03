@@ -61,7 +61,7 @@ rules:
     resources: ["leases"]
     resourceNames: ["gsched-scheduler", "gsched-rebalancer"]
     verbs: ["get", "update", "list", "watch"]
-  # Persists cluster-wide rebalancer cooldown state (lastRebalanced) in kube-system only.
+  # Persists cluster-wide rebalancer operation & cooldown state (state.json) in kube-system only.
   # Note: if GSCHED_LEASE_NAME is customized, update resourceNames to "<GSCHED_LEASE_NAME>-state".
   - apiGroups: [""]
     resources: ["configmaps"]
@@ -69,7 +69,7 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     resourceNames: ["gsched-rebalancer-state"]
-    verbs: ["get", "patch"]
+    verbs: ["get", "patch", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

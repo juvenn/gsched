@@ -10,6 +10,7 @@ import (
 type ClusterSnapshot struct {
 	Nodes                  []*v1.Node
 	Pods                   []*v1.Pod
+	Deployments            []*appsv1.Deployment
 	ReplicaSets            []*appsv1.ReplicaSet
 	Services               []*v1.Service
 	ReplicationControllers []*v1.ReplicationController

@@ -6,7 +6,198 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
+
+// WorkloadRef identifies the controlling Deployment or standalone ReplicaSet for a Pod
+// along with the generation and desired replica assumptions captured prior to eviction.
+type WorkloadRef struct {
+	Kind            string
+	Namespace       string
+	Name            string
+	UID             types.UID
+	Generation      int64
+	DesiredReplicas int32
+}
+
+// WorkloadObservation captures the current status of a Deployment or standalone ReplicaSet.
+type WorkloadObservation struct {
+	Found              bool
+	UID                types.UID
+	Generation         int64
+	ObservedGeneration int64
+	DesiredReplicas    int32
+	ReadyReplicas      int32
+	AvailableReplicas  int32
+	UpdatedReplicas    int32
+}
+
+// FindPodByUID locates a Pod in pods matching uid.
+func FindPodByUID(pods []*v1.Pod, uid types.UID) *v1.Pod {
+	if uid == "" {
+		return nil
+	}
+	for _, p := range pods {
+		if p != nil && p.UID == uid {
+			return p
+		}
+	}
+	return nil
+}
+
+// ResolveWorkload finds the owning Deployment (if present in snap.Deployments) or standalone
+// ReplicaSet for pod, returning its identity, generation, and desired replica count.
+func ResolveWorkload(pod *v1.Pod, snap ClusterSnapshot) (WorkloadRef, bool) {
+	if pod == nil {
+		return WorkloadRef{}, false
+	}
+	var rs *appsv1.ReplicaSet
+	for _, ref := range pod.OwnerReferences {
+		if ref.Kind != "ReplicaSet" || ref.Name == "" {
+			continue
+		}
+		for _, cand := range snap.ReplicaSets {
+			if cand != nil && cand.Namespace == pod.Namespace && cand.Name == ref.Name {
+				rs = cand
+				break
+			}
+		}
+		if rs != nil {
+			break
+		}
+	}
+	if rs == nil {
+		return WorkloadRef{}, false
+	}
+
+	for _, ref := range rs.OwnerReferences {
+		if ref.Kind != "Deployment" || ref.Name == "" {
+			continue
+		}
+		for _, d := range snap.Deployments {
+			if d != nil && d.Namespace == rs.Namespace && d.Name == ref.Name {
+				desired := int32(1)
+				if d.Spec.Replicas != nil {
+					desired = *d.Spec.Replicas
+				}
+				return WorkloadRef{
+					Kind:            "Deployment",
+					Namespace:       d.Namespace,
+					Name:            d.Name,
+					UID:             d.UID,
+					Generation:      d.Generation,
+					DesiredReplicas: desired,
+				}, true
+			}
+		}
+	}
+
+	desired := int32(1)
+	if rs.Spec.Replicas != nil {
+		desired = *rs.Spec.Replicas
+	}
+	return WorkloadRef{
+		Kind:            "ReplicaSet",
+		Namespace:       rs.Namespace,
+		Name:            rs.Name,
+		UID:             rs.UID,
+		Generation:      rs.Generation,
+		DesiredReplicas: desired,
+	}, true
+}
+
+// ObserveWorkload inspects the current state of the named Deployment or ReplicaSet in snap.
+func ObserveWorkload(snap ClusterSnapshot, kind, namespace, name string) WorkloadObservation {
+	switch kind {
+	case "Deployment":
+		for _, d := range snap.Deployments {
+			if d != nil && d.Namespace == namespace && d.Name == name {
+				desired := int32(1)
+				if d.Spec.Replicas != nil {
+					desired = *d.Spec.Replicas
+				}
+				return WorkloadObservation{
+					Found:              true,
+					UID:                d.UID,
+					Generation:         d.Generation,
+					ObservedGeneration: d.Status.ObservedGeneration,
+					DesiredReplicas:    desired,
+					ReadyReplicas:      d.Status.ReadyReplicas,
+					AvailableReplicas:  d.Status.AvailableReplicas,
+					UpdatedReplicas:    d.Status.UpdatedReplicas,
+				}
+			}
+		}
+	case "ReplicaSet":
+		for _, rs := range snap.ReplicaSets {
+			if rs != nil && rs.Namespace == namespace && rs.Name == name {
+				desired := int32(1)
+				if rs.Spec.Replicas != nil {
+					desired = *rs.Spec.Replicas
+				}
+				return WorkloadObservation{
+					Found:              true,
+					UID:                rs.UID,
+					Generation:         rs.Generation,
+					ObservedGeneration: rs.Status.ObservedGeneration,
+					DesiredReplicas:    desired,
+					ReadyReplicas:      rs.Status.ReadyReplicas,
+					AvailableReplicas:  rs.Status.AvailableReplicas,
+					UpdatedReplicas:    rs.Status.ReadyReplicas,
+				}
+			}
+		}
+	}
+	return WorkloadObservation{}
+}
+
+// CountReadyWorkloadPods counts live, non-terminating, Ready pods belonging to the named
+// Deployment or ReplicaSet, excluding excludePodUID if non-empty.
+func CountReadyWorkloadPods(snap ClusterSnapshot, kind, namespace, name string, excludePodUID types.UID) int32 {
+	allowedRS := make(map[string]bool)
+	switch kind {
+	case "Deployment":
+		for _, rs := range snap.ReplicaSets {
+			if rs == nil || rs.Namespace != namespace {
+				continue
+			}
+			for _, ref := range rs.OwnerReferences {
+				if ref.Kind == "Deployment" && ref.Name == name {
+					allowedRS[rs.Name] = true
+					break
+				}
+			}
+		}
+	case "ReplicaSet":
+		allowedRS[name] = true
+	default:
+		return 0
+	}
+
+	if len(allowedRS) == 0 {
+		return 0
+	}
+
+	var count int32
+	for _, pod := range snap.Pods {
+		if pod == nil || pod.Namespace != namespace {
+			continue
+		}
+		if excludePodUID != "" && pod.UID == excludePodUID {
+			continue
+		}
+		if pod.DeletionTimestamp != nil || IsTerminalPod(pod) || pod.Status.Phase != v1.PodRunning || !IsPodReady(pod) {
+			continue
+		}
+		for _, ref := range pod.OwnerReferences {
+			if ref.Kind == "ReplicaSet" && allowedRS[ref.Name] {
+				count++
+				break
+			}
+		}
+	}
+	return count
+}
 
 // IsTerminalPod reports whether a Pod has reached a terminal phase.
 func IsTerminalPod(pod *v1.Pod) bool {

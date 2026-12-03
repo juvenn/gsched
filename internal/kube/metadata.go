@@ -5,6 +5,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
 
@@ -20,8 +21,9 @@ const (
 	AnnotationGPUModels   = "gsched.io/gpu-models"
 	AnnotationTopology    = "gsched.io/topology"
 	AnnotationSpotPolicy  = "gsched.io/spot-policy"
-	AnnotationCostProfile = "gsched.io/cost-profile"
-	AnnotationRebalance   = "gsched.io/rebalance"
+	AnnotationCostProfile     = "gsched.io/cost-profile"
+	AnnotationRebalance       = "gsched.io/rebalance"
+	AnnotationRecoveryTimeout = "gsched.io/recovery-timeout"
 
 	// Node labels and annotations describing hardware, topology, and pricing.
 	LabelGPUModel            = "gsched.io/gpu-model"
@@ -42,6 +44,23 @@ func RebalanceAllowed(pod *v1.Pod) bool {
 		return true
 	}
 	return !strings.EqualFold(strings.TrimSpace(raw), "false")
+}
+
+// ParseRecoveryTimeout returns the Pod's gsched.io/recovery-timeout duration if validly set
+// to a positive duration, otherwise fallback.
+func ParseRecoveryTimeout(pod *v1.Pod, fallback time.Duration) time.Duration {
+	if pod == nil || len(pod.Annotations) == 0 {
+		return fallback
+	}
+	raw, ok := pod.Annotations[AnnotationRecoveryTimeout]
+	if !ok || strings.TrimSpace(raw) == "" {
+		return fallback
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil || d <= 0 {
+		return fallback
+	}
+	return d
 }
 
 // RequestedGPUs computes the effective nvidia.com/gpu count requested by a Pod,

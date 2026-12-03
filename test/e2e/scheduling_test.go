@@ -25,7 +25,7 @@ import (
 func TestScheduling(t *testing.T) {
 	costAndSpillover := features.New("Cost + Bin-Packing + Graceful Spillover").
 		Setup(func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
-			file := filepath.Join(repoRoot, "manifests", "examples", "llama-8b-kube.yaml")
+			file := filepath.Join(repoRoot, "manifests", "examples", "llama-8b-api.yaml")
 			if err := decoder.DecodeEachFile(ctx, os.DirFS(filepath.Dir(file)), filepath.Base(file),
 				decoder.CreateHandler(cfg.Client().Resources()),
 				decoder.MutateNamespace("default"),

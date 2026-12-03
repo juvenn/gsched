@@ -18,7 +18,6 @@ import (
 )
 
 type appConfig struct {
-	ConfigPath       string
 	SchedulerProfile *schedconfig.KubeSchedulerProfile
 	Rebalance        rebalance.Config
 }
@@ -43,7 +42,6 @@ func loadAppConfig(cfgPath string, lookup func(string) (string, bool)) (appConfi
 	}
 
 	return appConfig{
-		ConfigPath:       cfgPath,
 		SchedulerProfile: profile,
 		Rebalance:        rebalCfg,
 	}, nil

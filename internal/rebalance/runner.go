@@ -116,7 +116,6 @@ func (r *Runner) Run(ctx context.Context) {
 		"interval", r.cfg.Interval,
 		"minSavingsPercent", r.cfg.MinSavingsPercent,
 		"minPodAge", r.cfg.MinPodAge,
-		"maxEvictionsPercent", r.cfg.MaxEvictionsPercent,
 		"cooldown", r.cfg.Cooldown,
 		"recoveryTimeout", r.cfg.RecoveryTimeout,
 		"pendingGracePeriod", r.cfg.PendingGracePeriod,
@@ -283,14 +282,13 @@ func (r *Runner) RunOnce(ctx context.Context) error {
 		return r.reconcileActive(ctx, now, store, rec, snap)
 	}
 
-	// 3. Evaluate cluster snapshot and pick the top candidate.
-	plan := Plan(ctx, now, r.cfg, snap)
-	if len(plan) == 0 {
+	// 3. Evaluate cluster snapshot and select one move.
+	cand, ok := SelectNext(ctx, now, r.cfg, snap)
+	if !ok {
 		klog.V(3).InfoS("GPU rebalance cycle completed with no evictions")
 		return nil
 	}
 
-	cand := plan[0]
 	msg := fmt.Sprintf("rebalancing pod %s/%s from %s to %s (%s, est. saves $%.2f/hr)",
 		cand.Pod.Namespace, cand.Pod.Name, cand.FromNode, cand.ToNode, cand.Reason, cand.HourlySavingsUSD)
 

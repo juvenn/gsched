@@ -28,14 +28,11 @@ type ClusterSnapshot = kube.ClusterSnapshot
 // EvictionCandidate describes a single Pod selected for safe rebalancing eviction.
 type EvictionCandidate struct {
 	Pod              *v1.Pod
-	WorkloadKey      string
 	FromNode         string
 	ToNode           string
 	Reason           string
 	Explanation      string
 	HourlySavingsUSD float64
-	SavingsPercent   float64
-	RequestedGPUs    int64
 }
 
 type gpuNodeState struct {
@@ -43,29 +40,22 @@ type gpuNodeState struct {
 	gpu  policy.Node
 }
 
-// Plan evaluates the cluster snapshot and returns an ordered list of safe eviction candidates
-// honoring rollout gates, cluster-scaled disruption budgets, per-workload wave dedup, and virtual slot reservation.
-func Plan(ctx context.Context, now time.Time, cfg Config, snap ClusterSnapshot) []EvictionCandidate {
-	if cfg.MaxEvictionsPercent <= 0 || cfg.EvaluatorFactory == nil {
-		return nil
+// SelectNext evaluates the observed cluster snapshot and returns the single highest-value
+// safe eviction candidate, or (nil, false) if rebalancing should wait or no worthwhile move exists.
+func SelectNext(ctx context.Context, now time.Time, cfg Config, snap ClusterSnapshot) (*EvictionCandidate, bool) {
+	if cfg.EvaluatorFactory == nil {
+		return nil, false
 	}
 
-	// 1. Inspect all active gsched GPU pods for rollout gates & cluster disruption budget.
-	var totalGPUPods int
-	var inFlightUnready int
-	var sampleUnreadyPod string
-
+	// 1. Pause rebalancing during active cluster rollouts/scale-ups (freshly Pending GPU pods).
+	// Chronically stuck or image-failing Pending pods do not freeze cluster-wide rebalancing.
 	for _, pod := range snap.Pods {
 		if pod == nil || kube.IsTerminalPod(pod) {
 			continue
 		}
-		gpus := kube.RequestedGPUs(pod)
-		if pod.Spec.SchedulerName != cfg.SchedulerName || gpus == 0 {
+		if pod.Spec.SchedulerName != cfg.SchedulerName || kube.RequestedGPUs(pod) == 0 {
 			continue
 		}
-
-		// Pause the cycle only for freshly Pending GPU pods (active rollout / scale-up).
-		// Chronically stuck or image-failing Pending pods do not freeze cluster-wide rebalancing.
 		if pod.Spec.NodeName == "" || pod.Status.Phase == v1.PodPending {
 			if isFreshPendingPod(pod, now, cfg.PendingGracePeriod) {
 				klog.InfoS("Pausing GPU rebalance cycle: fresh Pending GPU pod detected",
@@ -73,36 +63,9 @@ func Plan(ctx context.Context, now time.Time, cfg Config, snap ClusterSnapshot) 
 					"age", kube.PodCreationAge(pod, now).Round(time.Second),
 					"pendingGracePeriod", cfg.PendingGracePeriod,
 				)
-				return nil
-			}
-			continue
-		}
-
-		totalGPUPods++
-		if isInFlightUnreadyPod(pod, now, cfg.PendingGracePeriod) {
-			inFlightUnready++
-			if sampleUnreadyPod == "" {
-				sampleUnreadyPod = kube.PodKey(pod)
+				return nil, false
 			}
 		}
-	}
-
-	if totalGPUPods == 0 {
-		return nil
-	}
-
-	budget := (totalGPUPods * cfg.MaxEvictionsPercent) / 100
-	if budget < 1 {
-		budget = 1
-	}
-	remainingBudget := budget - inFlightUnready
-	if remainingBudget <= 0 {
-		klog.InfoS("Skipping GPU rebalance cycle: cluster disruption budget exhausted",
-			"budget", budget,
-			"inFlightUnready", inFlightUnready,
-			"samplePod", sampleUnreadyPod,
-		)
-		return nil
 	}
 
 	// 2. Build schedulable GPU node map.
@@ -123,6 +86,9 @@ func Plan(ctx context.Context, now time.Time, cfg Config, snap ClusterSnapshot) 
 			node: node,
 			gpu:  gpuInfo,
 		}
+	}
+	if len(gpuNodes) < 2 {
+		return nil, false
 	}
 
 	// 3. Index ReplicaSets for ownership & readiness checks, plus PVC/PV usage for shared-RWO safety.
@@ -146,8 +112,8 @@ func Plan(ctx context.Context, now time.Time, cfg Config, snap ClusterSnapshot) 
 	}
 	pvcPodCount := kube.CountActivePodsByPVC(snap.Pods)
 
-	// 4. Evaluate each eligible Running gsched GPU pod, lazily building the placement evaluator
-	// only if at least one pod passes the cheap eligibility gates.
+	// 4. Evaluate each eligible Running gsched GPU pod against the observed snapshot,
+	// lazily building the placement evaluator only if at least one pod passes cheap gates.
 	var eval PlacementEvaluator
 	defer func() {
 		if eval != nil {
@@ -183,7 +149,6 @@ func Plan(ctx context.Context, now time.Time, cfg Config, snap ClusterSnapshot) 
 		if !ok || !kube.IsReplicaSetFullyReady(rs, minReplicasForEviction) {
 			continue
 		}
-		wlKey := kube.WorkloadKey(rs)
 
 		if cfg.MinPodAge > 0 && now.Sub(kube.PodStartTime(pod)) < cfg.MinPodAge {
 			continue
@@ -204,21 +169,21 @@ func Plan(ctx context.Context, now time.Time, cfg Config, snap ClusterSnapshot) 
 			eval, err = cfg.EvaluatorFactory(snap)
 			if err != nil {
 				klog.ErrorS(err, "Failed to build placement evaluator; skipping rebalance cycle")
-				return nil
+				return nil, false
 			}
 		}
 
-		cand, found := bestTargetForPod(ctx, pod, wlKey, req, currentNode, gpuNodes, allowedNodes, eval, cfg)
+		cand, found := bestTargetForPod(ctx, pod, req, currentNode, gpuNodes, allowedNodes, eval, cfg)
 		if found {
 			candidates = append(candidates, cand)
 		}
 	}
 
 	if len(candidates) == 0 {
-		return nil
+		return nil, false
 	}
 
-	// 6. Sort deterministically: highest hourly dollar savings first, then defrag, then pod key.
+	// 5. Pick one move deterministically: highest hourly dollar savings first, then defrag, then pod key.
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].HourlySavingsUSD != candidates[j].HourlySavingsUSD {
 			return candidates[i].HourlySavingsUSD > candidates[j].HourlySavingsUSD
@@ -229,44 +194,13 @@ func Plan(ctx context.Context, now time.Time, cfg Config, snap ClusterSnapshot) 
 		return kube.PodKey(candidates[i].Pod) < kube.PodKey(candidates[j].Pod)
 	})
 
-	// 7. Greedily pick up to remainingBudget, at most 1 per workload (Deployment or standalone ReplicaSet),
-	// reserving target capacity in the evaluator and recomputing the winning target + savings after prior reservations.
-	evictedWorkload := make(map[string]bool)
-	var selected []EvictionCandidate
-	for _, cand := range candidates {
-		if len(selected) >= remainingBudget {
-			break
-		}
-		if evictedWorkload[cand.WorkloadKey] {
-			continue
-		}
-		if len(selected) > 0 {
-			req, err := kube.ParsePodGPURequirements(cand.Pod)
-			if err != nil {
-				continue
-			}
-			curNode, ok := gpuNodes[cand.FromNode]
-			if !ok {
-				continue
-			}
-			recomputed, found := bestTargetForPod(ctx, cand.Pod, cand.WorkloadKey, req, curNode, gpuNodes, allowedNodes, eval, cfg)
-			if !found {
-				continue
-			}
-			cand = recomputed
-		}
-		eval.Reserve(cand.Pod, cand.ToNode)
-		evictedWorkload[cand.WorkloadKey] = true
-		selected = append(selected, cand)
-	}
-
-	return selected
+	winner := candidates[0]
+	return &winner, true
 }
 
 func bestTargetForPod(
 	ctx context.Context,
 	pod *v1.Pod,
-	workloadKey string,
 	req policy.Requirements,
 	currentNode *gpuNodeState,
 	gpuNodes map[string]*gpuNodeState,
@@ -318,14 +252,11 @@ func bestTargetForPod(
 
 	return EvictionCandidate{
 		Pod:              pod,
-		WorkloadKey:      workloadKey,
 		FromNode:         currentNode.node.Name,
 		ToNode:           winner.node.Name,
 		Reason:           decision.Code,
 		Explanation:      decision.Reason,
 		HourlySavingsUSD: decision.HourlySavingsUSD,
-		SavingsPercent:   decision.SavingsPercent,
-		RequestedGPUs:    req.RequestedGPUs,
 	}, true
 }
 
@@ -334,17 +265,4 @@ func isFreshPendingPod(pod *v1.Pod, now time.Time, grace time.Duration) bool {
 		return false
 	}
 	return kube.PodCreationAge(pod, now) < grace
-}
-
-func isInFlightUnreadyPod(pod *v1.Pod, now time.Time, grace time.Duration) bool {
-	if grace <= 0 {
-		return false
-	}
-	if pod.DeletionTimestamp != nil {
-		return now.Sub(pod.DeletionTimestamp.Time) < grace
-	}
-	if kube.IsPodReady(pod) || kube.IsChronicallyFailingPod(pod) {
-		return false
-	}
-	return now.Sub(kube.PodStartTime(pod)) < grace
 }

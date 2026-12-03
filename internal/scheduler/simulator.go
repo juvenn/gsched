@@ -38,7 +38,7 @@ func (s *swappableSnapshot) StorageInfos() framework.StorageInfoLister {
 
 // Simulator runs the real kube-scheduler PreFilter/Filter and PreScore/Score plugins
 // (including storage and GPUScheduler plugins) against a private point-in-time snapshot.
-// A Simulator instance is not safe for concurrent Evaluate or Reserve calls.
+// A Simulator instance is not safe for concurrent Evaluate calls.
 type Simulator struct {
 	cancel        context.CancelFunc
 	nodes         []*v1.Node
@@ -299,23 +299,4 @@ func (s *Simulator) Evaluate(ctx context.Context, pod *v1.Pod, currentNode strin
 		}
 	})
 	return targetScores, currentScore, currentFeasible, evalErr
-}
-
-// Reserve virtually moves pod from its current node to targetNode in the scratch snapshot.
-func (s *Simulator) Reserve(pod *v1.Pod, targetNode string) {
-	reserved := pod.DeepCopy()
-	reserved.Spec.NodeName = targetNode
-
-	replaced := false
-	for i, existing := range s.scheduledPods {
-		if existing != nil && existing.Namespace == pod.Namespace && existing.Name == pod.Name {
-			s.scheduledPods[i] = reserved
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		s.scheduledPods = append(s.scheduledPods, reserved)
-	}
-	s.sharedSnap.snap = schedcache.NewSnapshot(s.scheduledPods, s.nodes)
 }

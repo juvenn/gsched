@@ -2,7 +2,7 @@
 
 **Cost-effective GPU workload scheduler and rebalancer for Kubernetes.**
 
-`gsched` runs alongside `default-scheduler` (`schedulerName: gsched`) to match GPU capabilities, protect high-end `NVLink`/`NVSwitch` hosts from fragmentation, minimize `$/GPU-hr`, and calmly reclaim cheaper Spot/PCIe capacity for multi-replica services — prioritizing **steady progress and zero end-user impact** over aggressive optimization.
+`gsched` runs alongside `default-scheduler` (`schedulerName: gsched`) to match GPU capabilities, protect high-end `NVLink`/`NVSwitch` hosts from fragmentation, minimize `$/GPU-hr`, and calmly reclaim cheaper Spot/PCIe capacity for multi-replica services — prioritizing **steady, observed progress and bounded disruption** over aggressive optimization.
 
 ---
 
@@ -82,8 +82,8 @@ go test -tags=e2e -v -count=1 ./test/e2e/  # KWOK E2E suite (requires kwokctl)
 ## Trade-Offs & Limitations
 
 - **Active-Passive HA only:** Adding replicas improves availability (~2–15s failover), not scheduling throughput. Clusters beyond ~2,000 GPU nodes should split the rebalancer into a standalone Deployment (see [docs/ha-and-scalability.md](docs/ha-and-scalability.md)).
-- **Slow convergence by design:** The rebalancer runs on a calm periodic loop (`10m` default) with a cluster-wide etcd-persisted cooldown (`15m` default) and fails closed on control-plane read errors—trading fast convergence for zero end-user disruption.
-- **Multi-replica workloads only for rebalancing:** Single-replica (`replicas: 1`), standalone Pods, and Pods with `hostPath` or generic `ephemeral` volumes are never evicted; PVCs/CSI volumes are validated through `kube-scheduler`'s `VolumeBinding`, `VolumeRestrictions`, `VolumeZone`, and `NodeVolumeLimits` filters before eviction.
+- **Slow convergence by design:** The rebalancer runs on a calm periodic loop (`10m` default), executes at most **one outstanding rebalance operation cluster-wide** (persisting intent before eviction, waiting for observed workload recovery, then applying a `15m` default etcd-persisted cooldown), and fails closed on control-plane read/write errors.
+- **Multi-replica workloads only for rebalancing:** Single-replica (`replicas: 1`), standalone Pods, Pods with `hostPath` or generic `ephemeral` volumes, and Pods sharing a `ReadWriteOnce` PVC with another active Pod are never evicted; eligible PVCs/CSI volumes are validated through `kube-scheduler`'s `VolumeBinding`, `VolumeRestrictions`, `VolumeZone`, and `NodeVolumeLimits` filters before eviction.
 - **Single-node workloads only:** Multi-node distributed training / gang scheduling (InfiniBand/RoCE across nodes) and fractional GPU sharing (MIG/MPS/time-slicing) are intentionally out of scope.
 - **External node metadata & autoscaling:** `gsched` consumes `gsched.io/*` node labels/annotations and delegates node provisioning to Cluster Autoscaler or Karpenter.
 

@@ -13,7 +13,6 @@ import (
 // Returned scores are point-in-time predictions, not reservations.
 type PlacementEvaluator interface {
 	Evaluate(ctx context.Context, pod *v1.Pod, currentNode string, allowedNodes []string) (targetScores map[string]int64, currentScore int64, currentFeasible bool, err error)
-	Reserve(pod *v1.Pod, targetNode string)
 	Close()
 }
 

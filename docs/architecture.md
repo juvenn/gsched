@@ -19,10 +19,11 @@ Default `kube-scheduler` treats GPUs as opaque, fungible integers (`nvidia.com/g
 
 ### Core Principles
 
-1. **Zero end-user impact over fast or absolute balance:** Steady, calm progress and uninterrupted live inference traffic take strict priority over aggressive optimization. Slow convergence is an intentional design choice.
-2. **Fail closed on uncertainty:** If control-plane state cannot be verified (e.g., apiserver/etcd error reading cooldown state), rebalancing halts rather than risking unsafe evictions.
-3. **Coexistence with Kubernetes:** `gsched` runs alongside `default-scheduler` (`schedulerName: gsched`), respects all standard Kubernetes scheduling constraints (taints, affinities, CPU/memory, `PodTopologySpread`), and enforces `PodDisruptionBudget` atomically via the `policy/v1` Eviction API.
-4. **Zero-boilerplate workload UX:** Application teams express intent with simple Pod annotations—no CRDs or vendor-specific controllers to learn.
+1. **Bounded disruption over fast or absolute balance:** Steady, calm progress and observed recovery take strict priority over aggressive optimization. Slow convergence (one active rebalance operation at a time) is an intentional design choice.
+2. **Fail closed on uncertainty:** If control-plane state cannot be verified or updated (e.g., apiserver/etcd read error or optimistic concurrency conflict on operation state), rebalancing halts rather than risking unsafe evictions.
+3. **Explicit safety contract:** The placement simulator *predicts* a beneficial destination; the rebalance controller *bounds disruption* and *verifies observed workload recovery*. Neither simulation nor `PodDisruptionBudget` enforcement guarantees zero user impact or arrival at a specific destination node.
+4. **Coexistence with Kubernetes:** `gsched` runs alongside `default-scheduler` (`schedulerName: gsched`), respects all standard Kubernetes scheduling constraints (taints, affinities, CPU/memory, storage/PVC filters, `PodTopologySpread`), and enforces `PodDisruptionBudget` via the `policy/v1` Eviction API with a Pod UID precondition.
+5. **Zero-boilerplate workload UX:** Application teams express intent with simple Pod annotations—no CRDs or vendor-specific controllers to learn.
 
 ### Optimization Goals
 
@@ -47,25 +48,25 @@ Default `kube-scheduler` treats GPUs as opaque, fungible integers (`nvidia.com/g
 │                                                                                 │
 │  ┌────────────────────────────────────┐   ┌──────────────────────────────────┐  │
 │  │  Scheduler Plugin (GPUScheduler)   │   │  Embedded Rebalancer (Periodic)  │  │
-│  │  • Real-time Pod placement         │   │  • Level-triggered (def: 10m)    │  │
-│  │  • Hard filters + weighted scoring │   │  • Simulates K8s + GPU filters   │  │
-│  │  • Lease: gsched-scheduler         │   │  • Evicts via policy/v1 Eviction │  │
+│  │  • Real-time Pod placement         │   │  • 1 active operation at a time  │  │
+│  │  • Hard filters + GPU scoring      │   │  • Persist intent -> UID Evict   │  │
+│  │  • Lease: gsched-scheduler         │   │  • Observe recovery -> Cooldown  │  │
 │  └─────────────────┬──────────────────┘   │  • Lease: gsched-rebalancer      │  │
 │                    │                      └────────────────┬─────────────────┘  │
 │                    └──────────────┬────────────────────────┘                    │
 │                                   ▼                                             │
-│             Shared Decision Engine & In-Memory Informer Caches                  │
+│     Pure GPU Policy (internal/policy) & Shared Observations (internal/kube)     │
 └───────────────────────────────────┬─────────────────────────────────────────────┘
                                     │
                                     ▼
                              kube-apiserver
 ```
 
-### Why Single Binary + Shared Decision Engine?
+### Why Single Binary + Shared Policy & Observations?
 
-- **No eviction ping-pong:** The rebalancer evaluates the exact same GPU scoring model and full `kube-scheduler` Filter plugins (taints, node affinity, CPU/memory, topology spread) before evicting a Pod—guaranteeing the replacement Pod will actually land on the target node.
-- **No duplicate cluster watches:** Both components share `kube-scheduler`'s existing Informer caches (Nodes, Pods, ReplicaSets, Namespaces), cutting cluster-wide API/memory overhead in half.
-- **Decoupled HA Leases:** Scheduling and rebalancing use separate `coordination.k8s.io/v1` Leases (`gsched-scheduler` and `gsched-rebalancer`), so the rebalancer can be extracted into a standalone Deployment later without changing its election model.
+- **Consistent placement decisions:** The scheduler plugin and the rebalancer's placement simulator share the exact same pure GPU policy (`internal/policy`) and run the configured `kube-scheduler` Filter, Storage, and Score plugins before proposing an eviction—reducing the risk of eviction ping-pong while treating simulation results as predictions rather than reservations.
+- **No duplicate cluster watches:** Both components share `kube-scheduler`'s Informer caches (Nodes, Pods, Deployments, ReplicaSets, Namespaces, and storage objects), cutting cluster-wide API/memory overhead in half.
+- **Decoupled HA Leases:** Scheduling and rebalancing use separate `coordination.k8s.io/v1` Leases (`gsched-scheduler` and `gsched-rebalancer`), and the rebalancer persists its active operation and cooldown in `kube-system/gsched-rebalancer-state` (`state.json`).
 
 ---
 
@@ -73,8 +74,8 @@ Default `kube-scheduler` treats GPUs as opaque, fungible integers (`nvidia.com/g
 
 | Decision | Trade-Off Chosen | Rationale |
 | :--- | :--- | :--- |
-| **Active-Passive HA** (not Active-Active) | Replicas improve availability, not throughput. | Prevents concurrent GPU bind races and N× eviction thundering herds. A single active leader comfortably covers 1,000–2,000 GPU nodes. |
-| **Cluster-wide cooldown persisted in `ConfigMap`** | Slower convergence in multi-tenant small clusters (1 wave per cooldown window). | Prioritizes calm, predictable fleet behavior and zero end-user disruption; survives restarts/failovers with zero write RBAC in user namespaces. |
+| **Active-Passive HA** (not Active-Active) | Replicas improve availability, not throughput. | Prevents concurrent GPU bind races and concurrent eviction loops. A single active leader comfortably covers 1,000–2,000 GPU nodes. |
+| **One outstanding rebalance + etcd state (`ConfigMap`)** | Slower convergence (1 observed move at a time, followed by cooldown after recovery). | Eliminates speculative multi-move wave reservations, survives crashes/failovers via pre-eviction persistence, and keeps blast radius strictly bounded with zero write RBAC in user namespaces. |
 | **Calm periodic loop** (not event-driven descheduling) | Cost reclamation waits up to `GSCHED_REBALANCE_INTERVAL` (default `10m`). | Avoids reacting to transient rollout gaps, naturally handles PDB retries, and keeps CPU/API overhead near zero. |
 | **Annotations + Env Vars** (not CRDs) | Policy is centralized on the `gsched` Deployment; per-workload control is via Pod annotations. | Eliminates CRD sprawl and onboarding friction for ML teams while keeping cluster-wide safety guardrails under platform control. |
 | **Multi-replica workloads only (`>= 2` replicas)** | Single-replica services are never automatically rebalanced. | Eviction deletes a Pod before creating a replacement (no surge); evicting a 1-replica LLM service causes minutes of full downtime during weight cold-start. |

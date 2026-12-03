@@ -2,7 +2,6 @@ package rebalance
 
 import (
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -14,7 +13,6 @@ const (
 	EnvRebalanceInterval   = "GSCHED_REBALANCE_INTERVAL"
 	EnvMinSavingsPercent   = "GSCHED_MIN_SAVINGS_PERCENT"
 	EnvMinPodAge           = "GSCHED_MIN_POD_AGE"
-	EnvMaxEvictionsPercent = "GSCHED_MAX_EVICTIONS_PERCENT"
 	EnvCooldown            = "GSCHED_COOLDOWN"
 	EnvRecoveryTimeout     = "GSCHED_RECOVERY_TIMEOUT"
 	EnvPendingGracePeriod  = "GSCHED_PENDING_GRACE_PERIOD"
@@ -33,7 +31,6 @@ type Config struct {
 	Interval            time.Duration
 	MinSavingsPercent   float64
 	MinPodAge           time.Duration
-	MaxEvictionsPercent int
 	Cooldown            time.Duration
 	RecoveryTimeout     time.Duration
 	PendingGracePeriod  time.Duration
@@ -60,7 +57,6 @@ func DefaultConfig() Config {
 		Interval:            10 * time.Minute,
 		MinSavingsPercent:   20,
 		MinPodAge:           5 * time.Minute,
-		MaxEvictionsPercent: 4,
 		Cooldown:            15 * time.Minute,
 		RecoveryTimeout:     15 * time.Minute,
 		PendingGracePeriod:  10 * time.Minute,
@@ -74,11 +70,6 @@ func DefaultConfig() Config {
 		RenewDeadline:  10 * time.Second,
 		RetryPeriod:    2 * time.Second,
 	}
-}
-
-// LoadConfigFromEnv reads GSCHED_* environment variables using os.LookupEnv.
-func LoadConfigFromEnv() (Config, error) {
-	return ConfigFromEnv(os.LookupEnv)
 }
 
 // ConfigFromEnv parses and validates GSCHED_* configuration from the given lookup function.
@@ -119,14 +110,6 @@ func ConfigFromEnv(lookup func(string) (string, bool)) (Config, error) {
 			return cfg, fmt.Errorf("invalid %s=%q: must be a non-negative duration", EnvMinPodAge, v)
 		}
 		cfg.MinPodAge = d
-	}
-
-	if v, ok := lookup(EnvMaxEvictionsPercent); ok && strings.TrimSpace(v) != "" {
-		n, err := strconv.Atoi(strings.TrimSpace(v))
-		if err != nil || n < 0 || n > 100 {
-			return cfg, fmt.Errorf("invalid %s=%q: must be an integer between 0 and 100", EnvMaxEvictionsPercent, v)
-		}
-		cfg.MaxEvictionsPercent = n
 	}
 
 	if v, ok := lookup(EnvCooldown); ok && strings.TrimSpace(v) != "" {

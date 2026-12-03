@@ -293,20 +293,6 @@ func OwningReplicaSetKey(pod *v1.Pod) (string, bool) {
 	return "", false
 }
 
-// WorkloadKey identifies the logical workload owning a ReplicaSet: its owning Deployment if present,
-// falling back to the standalone ReplicaSet itself.
-func WorkloadKey(rs *appsv1.ReplicaSet) string {
-	if rs == nil {
-		return ""
-	}
-	for _, ref := range rs.OwnerReferences {
-		if ref.Kind == "Deployment" && ref.Name != "" {
-			return "deploy/" + rs.Namespace + "/" + ref.Name
-		}
-	}
-	return "rs/" + rs.Namespace + "/" + rs.Name
-}
-
 // IsReplicaSetFullyReady reports whether rs has at least minReplicas desired and all desired replicas ready.
 func IsReplicaSetFullyReady(rs *appsv1.ReplicaSet, minReplicas int32) bool {
 	if rs == nil {
@@ -385,15 +371,14 @@ func HasSharedRWOClaim(
 		if pvc != nil && pvc.Spec.VolumeName != "" {
 			pv = pvMap[pvc.Spec.VolumeName]
 		}
-		if !IsMultiNodePVC(pvc, pv) {
+		if !isMultiNodePVC(pvc, pv) {
 			return true
 		}
 	}
 	return false
 }
 
-// IsMultiNodePVC reports whether the bound PV (or PVC if unbound) allows multi-node access.
-func IsMultiNodePVC(pvc *v1.PersistentVolumeClaim, pv *v1.PersistentVolume) bool {
+func isMultiNodePVC(pvc *v1.PersistentVolumeClaim, pv *v1.PersistentVolume) bool {
 	var modes []v1.PersistentVolumeAccessMode
 	if pv != nil && len(pv.Spec.AccessModes) > 0 {
 		modes = pv.Spec.AccessModes

@@ -18,6 +18,7 @@ Add `schedulerName: gsched` to `pod.spec` and express GPU requirements via Pod a
 | `gsched.io/spot-policy` | `enum` | `forbidden`, `preferred`, `required` | `forbidden` | `forbidden`: rejects `spot` nodes. `required`: rejects non-`spot` nodes. `preferred`: allows all and boosts `spot` in scoring. |
 | `gsched.io/cost-profile` | `enum` | `cheapest`, `balanced`, `performance` | `balanced` | Selects the scoring weight preset. |
 | `gsched.io/rebalance` | `bool` | `"true"`, `"false"` | `"true"` | Set `"false"` to opt a workload out of automated rebalancing. |
+| `gsched.io/recovery-timeout` | `duration` | positive Go duration (e.g. `"20m"`) | `GSCHED_RECOVERY_TIMEOUT` (`15m`) | Optional per-workload deadline for the rebalancer to observe recovery after eviction (useful for slow PVC-backed model cold starts). |
 
 > **Why `spot-policy` defaults to `forbidden`:** Production inference services are typically availability-sensitive; opting *into* spot preemption explicitly is safer than landing production traffic on spot instances by accident.
 

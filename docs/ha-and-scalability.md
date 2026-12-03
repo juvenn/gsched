@@ -23,7 +23,7 @@ This guide sets operational expectations for running `gsched` in production Kube
 Both components in `gsched` make cluster-wide placement decisions against an in-memory Informer cache and **must have exactly one active writer at a time**:
 
 1. **Scheduler (`GPUScheduler`):** Two active schedulers picking the same free GPU slot cause bind conflicts, failed admission, and wasted cycles.
-2. **Embedded Rebalancer:** Two active rebalancers would independently compute full disruption budgets and evict $N\times$ Pods simultaneously (thundering herd).
+2. **Embedded Rebalancer:** Two active rebalancers would race on the singleton operation state and risk issuing concurrent evictions across the cluster.
 
 ### Decoupled Leader Election
 
@@ -32,7 +32,7 @@ Both components in `gsched` make cluster-wide placement decisions against an in-
 - **Scheduler Lease (`kube-system/gsched-scheduler`):** Enabled via `leaderElection.leaderElect: true` in [config/scheduler-config.yaml](../config/scheduler-config.yaml).
 - **Rebalancer Lease (`kube-system/gsched-rebalancer`):** Enabled by default (`GSCHED_LEADER_ELECT=true`), using a dedicated low-QPS API client isolated from scheduler `Bind` and eviction traffic, plus a unique per-process holder identity (`<POD_NAME>_<uuid>`).
 
-Because the two Leases are independent, the scheduler leader may run on Replica A while the rebalancer leader runs on Replica B. This is safe and intentional—both replicas hold warm Informer caches, and the rebalancer's cluster-wide cooldown (`kube-system/gsched-rebalancer-state`) persists across failovers in etcd.
+Because the two Leases are independent, the scheduler leader may run on Replica A while the rebalancer leader runs on Replica B. This is safe and intentional—both replicas hold warm Informer caches, and the rebalancer's active operation and cooldown state (`kube-system/gsched-rebalancer-state`, key `state.json`) persist across failovers in etcd with `ResourceVersion`-checked updates.
 
 ### Failover Behavior
 
@@ -69,8 +69,8 @@ Because GPU inference workloads are denser and lower-churn than stateless CPU wo
 Past ~1,000–2,000 GPU nodes or ~50,000+ total pods, the following trade-offs become relevant:
 
 1. **Shared Go runtime & API client QPS:** In single-binary mode, heavy rebalance evaluation cycles share CPU, GC, and API server QPS with real-time Pod scheduling.
-2. **Large percentage eviction waves:** At 10,000 GPU pods, the default `4%` disruption budget allows up to 400 evictions in one wave—consider lowering `GSCHED_MAX_EVICTIONS_PERCENT` (e.g., to `1` or `2`) in very large fleets.
-3. **Global Pending gate:** A fresh `Pending` GPU Pod pauses cluster-wide rebalancing for up to `GSCHED_PENDING_GRACE_PERIOD` (default `10m`). In very large multi-tenant clusters where some team is frequently scaling up, rebalancing may pause more often (aligned with our conservative, zero-impact principle).
+2. **Single-operation convergence rate:** Bounding rebalancing to one outstanding operation at a time (plus recovery time and cooldown) keeps blast radius minimal, but means large clusters with hundreds of drifted Pods converge gradually.
+3. **Global Pending gate:** A fresh `Pending` GPU Pod pauses cluster-wide rebalancing for up to `GSCHED_PENDING_GRACE_PERIOD` (default `10m`). In very large multi-tenant clusters where some team is frequently scaling up, rebalancing may pause more often (aligned with our conservative, bounded-disruption principle).
 4. **Per-Pod rebalance simulation cost:** Simulating full `kube-scheduler` Filters and scoring scales with `(eligible GPU Pods × GPU Nodes)` per cycle.
 
 ---
@@ -79,10 +79,10 @@ Past ~1,000–2,000 GPU nodes or ~50,000+ total pods, the following trade-offs b
 
 If a cluster grows past the ~1,000–2,000 GPU node sweet spot, **stay Active-Passive** and apply these upgrades in order:
 
-1. **Split the Rebalancer into a Standalone Deployment:** Run the rebalancer as its own 2–3 replica Active-Passive Deployment (reusing `gsched-rebalancer` Lease) to isolate GC, CPU, memory, and API QPS from real-time scheduling.
+1. **Split the Rebalancer into a Separate Deployment:** Run a dedicated `gsched` Deployment for rebalancing (reusing the `gsched-rebalancer` Lease) to isolate GC, CPU, memory, and API QPS from real-time scheduling.
 2. **Cache Parsed Node Metadata:** Cache parsed GPU node metadata on Node Informer updates instead of re-parsing labels per scheduling cycle.
-3. **Deduplicate Identical Replica Evaluations:** Group rebalance scoring by `(PodGPURequirements, currentNodeGPUClass)` instead of re-scoring every identical replica independently.
-4. **Add Absolute Wave Caps & Pool-Scoped Pending Gates:** Introduce an absolute max-evictions-per-cycle cap alongside the percentage budget, and scope the Pending pause gate per GPU node pool or namespace.
+3. **Deduplicate Identical Replica Evaluations:** Group rebalance scoring by `(Requirements, currentNodeGPUClass)` instead of re-scoring every identical replica independently.
+4. **Pool-Scoped Concurrency & Pending Gates:** Allow independent single-operation state and Pending pause gates per GPU node pool or namespace when higher convergence throughput is needed.
 
 ---
 

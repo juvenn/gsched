@@ -41,12 +41,12 @@ func TestSchedulerConfigYAML(t *testing.T) {
 
 	foundScore := false
 	for _, s := range p.Score.Enabled {
-		if s.Name == scheduler.Name && s.Weight == 10 {
+		if s.Name == scheduler.Name && s.Weight == 4 {
 			foundScore = true
 		}
 	}
 	if !foundScore {
-		t.Fatalf("expected %s enabled in Score with weight 10, got %+v", scheduler.Name, p.Score.Enabled)
+		t.Fatalf("expected %s enabled in Score with weight 4, got %+v", scheduler.Name, p.Score.Enabled)
 	}
 
 	loaded, err := scheduler.LoadProfile(cfgPath, "gsched")

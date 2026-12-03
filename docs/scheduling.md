@@ -16,7 +16,7 @@ Add `schedulerName: gsched` to `pod.spec` and express GPU requirements via Pod a
 | `gsched.io/gpu-models` | `string` (CSV) | e.g., `L4,A10G,A100` (case-insensitive) | `""` (any) | **Hard filter:** Node's `gpu-model` must be in the list. |
 | `gsched.io/topology` | `enum` | `any`, `pcie`, `nvlink`, `nvswitch` | `any` | **Hard filter:** Minimum interconnect tier (`pcie < nvlink < nvswitch`). |
 | `gsched.io/spot-policy` | `enum` | `forbidden`, `preferred`, `required` | `forbidden` | `forbidden`: rejects `spot` nodes. `required`: rejects non-`spot` nodes. `preferred`: allows all and boosts `spot` in scoring. |
-| `gsched.io/cost-profile` | `enum` | `cheapest`, `balanced`, `performance` | `balanced` | Selects the scoring weight preset. |
+| `gsched.io/cost-profile` | `enum` | `cheapest`, `balanced`, `performance` | `balanced` | Selects the placement priority order. |
 | `gsched.io/rebalance` | `bool` | `"true"`, `"false"` | `"true"` | Set `"false"` to opt a workload out of automated rebalancing. |
 | `gsched.io/recovery-timeout` | `duration` | positive Go duration (e.g. `"20m"`) | `GSCHED_RECOVERY_TIMEOUT` (`15m`) | Optional per-workload deadline for the rebalancer to observe recovery after eviction (useful for slow PVC-backed model cold starts). |
 
@@ -53,45 +53,31 @@ Before scoring, a candidate node is rejected if it fails any of the following ch
 
 ---
 
-## 3. Scoring Model
+## 3. Scoring Model (Explicit Priorities)
 
-All feasible nodes are scored on **4 sub-scores** (each scaled to `[0, 100]`) and combined using the Pod's `cost-profile` weights.
+Rather than blending unrelated dimensions with opaque weights (where adding an expensive outlier node can compress cost differences and flip rankings), `gsched` ranks feasible nodes using **explicit lexicographic priorities** in `internal/policy`, then maps the resulting equivalence ranks onto Kubernetes' `[0, 100]` integer score range (`100` for the top equivalence class, `0` for the bottom, `100` when all feasible nodes tie).
 
-### 3.1 Sub-Scores
+### 3.1 Priority Dimensions
 
-1. **Cost Efficiency (`costScore`):** Normalized relatively across all feasible nodes in the current scheduling cycle so the cheapest feasible node gets `100` and the most expensive gets `0` (`100` if all feasible nodes have equal cost):
-   ```text
-   costScore = 100 * (maxCost - node.CostPerGPUHour) / (maxCost - minCost)
-   ```
+1. **Cost (`$/GPU-hr`):** Lower `gsched.io/cost-per-gpu-hour` wins.
+2. **Topology Fit & Anti-Fragmentation:**
+   - **Multi-GPU Pod (`>= 2` GPUs):** `nvswitch > nvlink > pcie`.
+   - **Single-GPU Pod (`1` GPU):** Protects large high-bandwidth hosts from fragmentation: `pcie > nvlink (<8 GPUs) > nvlink (>=8 GPUs) > nvswitch`.
+3. **Bin-Packing:** Higher post-placement GPU utilization `(usedGPUs + requestedGPUs) / totalGPUs` wins so partially used nodes fill first and idle nodes can scale down.
+4. **Pricing Tier Fit (tie-breaker):**
+   - `spot-policy: preferred` → `spot > reserved > on-demand`
+   - `spot-policy: forbidden` → `reserved > on-demand`
+   - `spot-policy: required` → `spot`
 
-2. **Topology Fit & Anti-Fragmentation (`topologyScore`):**
-   - **Multi-GPU Pod (`>= 2` GPUs):** Rewards high-bandwidth interconnects: `nvswitch=100`, `nvlink=70`, `pcie=20`.
-   - **Single-GPU Pod (`1` GPU):** Protects large NVLink/NVSwitch hosts from fragmentation: `pcie=100`, `nvlink=40` (`20` if node has `>= 8` GPUs), `nvswitch=10`.
+### 3.2 Priority Order by `gsched.io/cost-profile`
 
-3. **Bin-Packing (`binPackScore`):** Prefers packing onto partially used GPU nodes so full multi-GPU hosts stay free and idle nodes can scale down:
-   ```text
-   binPackScore = clamp(0, 100, 100 * (usedGPUs + requestedGPUs) / totalGPUs)
-   ```
+| `cost-profile` | Priority Order (after hard constraints) | Best For |
+| :--- | :--- | :--- |
+| **`cheapest`** | **Cost** → Topology fit → Bin-packing → Pricing tier | Dev, staging, embeddings, best-effort APIs |
+| **`balanced`** *(default)* | **1-GPU:** Topology fit (protect `nvlink`/`nvswitch`) → **Cost** → Bin-packing → Pricing tier<br>**Multi-GPU (`>= 2`):** **Cost** → Topology fit → Bin-packing → Pricing tier | General production LLM inference |
+| **`performance`** | **Topology fit** (`nvswitch > nvlink > pcie` for multi-GPU; protects high-end hosts for 1-GPU) → **Cost** → Bin-packing → Pricing tier | Latency-critical multi-GPU Tensor Parallel LLMs |
 
-4. **Pricing Tier Fit (`pricingTierScore`):** Rewards matching the workload's pricing preference (preferring already-paid `reserved` capacity over incremental `on-demand` spend):
-
-   | `spot-policy` | `spot` | `reserved` | `on-demand` |
-   | :--- | :---: | :---: | :---: |
-   | `preferred` | `100` | `70` | `40` |
-   | `forbidden` | *(filtered)* | `100` | `60` |
-   | `required` | `100` | *(filtered)* | *(filtered)* |
-
-### 3.2 Weight Presets (`gsched.io/cost-profile`)
-
-```text
-finalScore = wCost*costScore + wTopo*topologyScore + wBin*binPackScore + wTier*pricingTierScore
-```
-
-| `cost-profile` | `wCost` | `wTopo` | `wBin` | `wTier` | Best For |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| `cheapest` | `0.50` | `0.10` | `0.20` | `0.20` | Dev, staging, embeddings, best-effort APIs |
-| `balanced` *(default)* | `0.35` | `0.30` | `0.20` | `0.15` | General production LLM inference |
-| `performance` | `0.15` | `0.55` | `0.15` | `0.15` | Latency-critical multi-GPU Tensor Parallel LLMs |
+> **Interaction with built-in Kubernetes scorers:** Because rank scores span the full `[0, 100]` range, [config/scheduler-config.yaml](../config/scheduler-config.yaml) configures `GPUScheduler` with `weight: 4` (max `400` pts). This cleanly overrides default resource-spreading scorers (`LeastAllocated` `100` + `BalancedAllocation` `100` + `ImageLocality` `100`) while still allowing strong combined soft constraints (e.g., `PreferNoSchedule` `300` + soft `NodeAffinity` `200`) to take precedence. Operators can raise or lower `weight` in the scheduler profile as needed.
 
 ---
 
@@ -133,13 +119,13 @@ spec:
               nvidia.com/gpu: "1"
 ```
 
-| Node | `costScore` | `topologyScore` | `binPackScore` | `pricingTierScore` | **Final (`cheapest`)** |
+| Node | `$/GPU-hr` | Interconnect | Bin-Pack | Tier | **Rank Score (`cheapest`)** |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| `gpu-l4-spot-1` | `100` | `100` | `25` | `100` | **85** (Winner) |
-| `gpu-l4-od-1` | `88` | `100` | `25` | `40` | **67** |
-| `gpu-h100-od-1` | `0` | `10` | `12` | `40` | **11** |
+| `gpu-l4-spot-1` | `$0.28` | `pcie` | `25%` | `spot` | **100** (Winner — lowest cost) |
+| `gpu-l4-od-1` | `$0.70` | `pcie` | `25%` | `on-demand` | **50** |
+| `gpu-h100-od-1` | `$3.90` | `nvswitch` | `12%` | `on-demand` | **0** |
 
-- Replicas 1–4 pack onto `gpu-l4-spot-1` (each subsequent replica increases `binPackScore` from `25 → 50 → 75 → 100`).
+- Replicas 1–4 pack onto `gpu-l4-spot-1` (when another empty L4 Spot node exists at the same `$0.28/GPU-hr` and `pcie`, bin-packing breaks the tie in favor of the partially used node).
 - Replica 5 gracefully spills over to `gpu-l4-od-1` instead of staying `Pending`—and stays off `gpu-h100-od-1`.
 
 ### Example B: 4-GPU 70B LLM (Tensor Parallel, Production On-Demand)

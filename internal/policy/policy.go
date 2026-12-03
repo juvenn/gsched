@@ -3,16 +3,19 @@ package policy
 import (
 	"fmt"
 	"math"
+	"sort"
 )
 
 const (
 	ReasonCostSavings     = "cost-savings"
 	ReasonDefragmentation = "defragmentation"
+
+	floatEps = 1e-9
 )
 
 // Decision is the outcome of a binary policy check.
 // Reason is always populated when Allowed is false; when Allowed is true it may be empty
-// on hot paths and formatted lazily via Explain.
+// on hot paths.
 type Decision struct {
 	Allowed bool
 	Reason  string
@@ -56,52 +59,117 @@ func Match(req Requirements, node Node) Decision {
 	return Decision{Allowed: true}
 }
 
-// Evaluation holds per-node GPU scoring components prior to cross-node normalization.
+// Evaluation holds per-node GPU attributes and priority-ready metrics for ranking candidate nodes.
 type Evaluation struct {
-	CostPerGPUHour   float64
-	TopologyScore    float64
-	BinPackScore     float64
-	PricingTierScore float64
+	CostPerGPUHour float64
+	Interconnect   Topology
+	PricingTier    PricingTier
+	TotalGPUs      int64
+	BinPackRatio   float64 // Post-placement GPU utilization in [0, 1].
+	TopologyFit    int     // Higher is better for the workload's GPU count.
+	TierFit        int     // Higher is better for the workload's spot policy.
 }
 
 // Explain formats a human-readable summary of an Evaluation for logs, dry-runs, and tests.
 func (e Evaluation) Explain() string {
-	return fmt.Sprintf("cost=$%.2f/gpu-hr topo=%.0f binpack=%.0f tier=%.0f",
-		e.CostPerGPUHour, e.TopologyScore, e.BinPackScore, e.PricingTierScore)
+	return fmt.Sprintf("cost=$%.2f/gpu-hr interconnect=%s tier=%s binpack=%.0f%%",
+		e.CostPerGPUHour, e.Interconnect, e.PricingTier, e.BinPackRatio*100)
 }
 
 // Evaluate computes the node-local GPU evaluation for placing req onto node given current GPU usage.
 func Evaluate(req Requirements, node Node, usage Usage) Evaluation {
 	return Evaluation{
-		CostPerGPUHour:   node.CostPerGPUHour,
-		TopologyScore:    topologyScore(req.RequestedGPUs, usage.TotalGPUs, node.Interconnect),
-		BinPackScore:     binPackScore(usage.UsedGPUs, req.RequestedGPUs, usage.TotalGPUs),
-		PricingTierScore: pricingTierScore(req.SpotPolicy, node.PricingTier),
+		CostPerGPUHour: node.CostPerGPUHour,
+		Interconnect:   node.Interconnect,
+		PricingTier:    node.PricingTier,
+		TotalGPUs:      usage.TotalGPUs,
+		BinPackRatio:   binPackRatio(usage.UsedGPUs, req.RequestedGPUs, usage.TotalGPUs),
+		TopologyFit:    topologyFitRank(req.RequestedGPUs, usage.TotalGPUs, node.Interconnect),
+		TierFit:        pricingTierRank(req.SpotPolicy, node.PricingTier),
 	}
 }
 
-// Score normalizes candidate evaluations into [0, 100] scores for the given workload requirements.
+// Compare compares two candidate evaluations under req's explicit priority order.
+// It returns >0 if a is preferred over b, <0 if b is preferred over a, and 0 if they are equivalent,
+// along with a concise explanation of the deciding priority.
+//
+// Priority orders (Option A):
+//   - cheapest:    cost -> topologyFit -> binPack -> pricingTier
+//   - balanced:    (1-GPU) topologyFit -> cost -> binPack -> pricingTier
+//                  (>=2-GPU) cost -> topologyFit -> binPack -> pricingTier
+//   - performance: topologyFit -> cost -> binPack -> pricingTier
+func Compare(req Requirements, a, b Evaluation) (int, string) {
+	topologyFirst := req.CostProfile == CostProfilePerformance ||
+		(req.CostProfile != CostProfileCheapest && req.RequestedGPUs <= 1)
+
+	if topologyFirst {
+		if cmp, reason := compareTopology(req.RequestedGPUs, a, b); cmp != 0 {
+			return cmp, reason
+		}
+		if cmp, reason := compareCost(a, b); cmp != 0 {
+			return cmp, reason
+		}
+	} else {
+		if cmp, reason := compareCost(a, b); cmp != 0 {
+			return cmp, reason
+		}
+		if cmp, reason := compareTopology(req.RequestedGPUs, a, b); cmp != 0 {
+			return cmp, reason
+		}
+	}
+
+	if cmp, reason := compareBinPack(a, b); cmp != 0 {
+		return cmp, reason
+	}
+	if cmp, reason := compareTier(a, b); cmp != 0 {
+		return cmp, reason
+	}
+	return 0, "equal priority across all dimensions"
+}
+
+// Score encodes the explicit lexicographic priority order of evaluations into Kubernetes'
+// [0, 100] integer score range. Equivalent candidates receive identical scores, and relative
+// ordering between any two candidates is independent of irrelevant outlier candidates.
 func Score(req Requirements, evaluations map[string]Evaluation) map[string]int64 {
 	out := make(map[string]int64, len(evaluations))
 	if len(evaluations) == 0 {
 		return out
 	}
 
-	minCost := math.Inf(1)
-	maxCost := math.Inf(-1)
-	for _, ev := range evaluations {
-		if ev.CostPerGPUHour < minCost {
-			minCost = ev.CostPerGPUHour
+	names := make([]string, 0, len(evaluations))
+	for name := range evaluations {
+		names = append(names, name)
+	}
+	sort.Slice(names, func(i, j int) bool {
+		cmp, _ := Compare(req, evaluations[names[i]], evaluations[names[j]])
+		if cmp != 0 {
+			return cmp > 0 // best first
 		}
-		if ev.CostPerGPUHour > maxCost {
-			maxCost = ev.CostPerGPUHour
+		return names[i] < names[j]
+	})
+
+	// Group tied candidates into equivalence ranks 0 .. numRanks-1.
+	ranks := make([]int, len(names))
+	numRanks := 1
+	for i := 1; i < len(names); i++ {
+		cmp, _ := Compare(req, evaluations[names[i-1]], evaluations[names[i]])
+		if cmp != 0 {
+			numRanks++
 		}
+		ranks[i] = numRanks - 1
 	}
 
-	weights := weightsForProfile(req.CostProfile)
-	for name, ev := range evaluations {
-		cScore := costScore(ev.CostPerGPUHour, minCost, maxCost)
-		out[name] = combineScore(weights, cScore, ev.TopologyScore, ev.BinPackScore, ev.PricingTierScore)
+	if numRanks == 1 {
+		for _, name := range names {
+			out[name] = 100
+		}
+		return out
+	}
+
+	denom := float64(numRanks - 1)
+	for i, name := range names {
+		score := math.Round(100.0 * float64(numRanks-1-ranks[i]) / denom)
+		out[name] = int64(clamp(score, 0, 100))
 	}
 	return out
 }
@@ -165,104 +233,121 @@ func WorthMoving(req Requirements, current, alternative Node, thresholds MoveThr
 	}
 }
 
-type scoreWeights struct {
-	cost        float64
-	topology    float64
-	binPack     float64
-	pricingTier float64
-}
-
-func weightsForProfile(profile CostProfile) scoreWeights {
-	switch profile {
-	case CostProfileCheapest:
-		return scoreWeights{cost: 0.50, topology: 0.10, binPack: 0.20, pricingTier: 0.20}
-	case CostProfilePerformance:
-		return scoreWeights{cost: 0.15, topology: 0.55, binPack: 0.15, pricingTier: 0.15}
-	default: // balanced
-		return scoreWeights{cost: 0.35, topology: 0.30, binPack: 0.20, pricingTier: 0.15}
+func compareCost(a, b Evaluation) (int, string) {
+	if math.Abs(a.CostPerGPUHour-b.CostPerGPUHour) <= floatEps {
+		return 0, ""
 	}
-}
-
-func costScore(cost, minCost, maxCost float64) float64 {
-	if maxCost <= minCost {
-		return 100
+	if a.CostPerGPUHour < b.CostPerGPUHour {
+		return 1, fmt.Sprintf("lower cost ($%.2f < $%.2f/gpu-hr)", a.CostPerGPUHour, b.CostPerGPUHour)
 	}
-	return clampScore(100.0 * (maxCost - cost) / (maxCost - minCost))
+	return -1, fmt.Sprintf("higher cost ($%.2f > $%.2f/gpu-hr)", a.CostPerGPUHour, b.CostPerGPUHour)
 }
 
-func topologyScore(requestedGPUs, totalGPUs int64, interconnect Topology) float64 {
+func compareTopology(requestedGPUs int64, a, b Evaluation) (int, string) {
+	if a.TopologyFit == b.TopologyFit {
+		return 0, ""
+	}
+	if requestedGPUs >= 2 {
+		if a.TopologyFit > b.TopologyFit {
+			return 1, fmt.Sprintf("better multi-GPU interconnect (%s > %s)", a.Interconnect, b.Interconnect)
+		}
+		return -1, fmt.Sprintf("worse multi-GPU interconnect (%s < %s)", a.Interconnect, b.Interconnect)
+	}
+	if a.TopologyFit > b.TopologyFit {
+		return 1, fmt.Sprintf("protects %s host from 1-GPU fragmentation (%s preferred)", b.Interconnect, a.Interconnect)
+	}
+	return -1, fmt.Sprintf("avoids fragmenting %s host (%s preferred)", a.Interconnect, b.Interconnect)
+}
+
+func compareBinPack(a, b Evaluation) (int, string) {
+	if math.Abs(a.BinPackRatio-b.BinPackRatio) <= floatEps {
+		return 0, ""
+	}
+	if a.BinPackRatio > b.BinPackRatio {
+		return 1, fmt.Sprintf("higher GPU bin-packing (%.0f%% > %.0f%%)", a.BinPackRatio*100, b.BinPackRatio*100)
+	}
+	return -1, fmt.Sprintf("lower GPU bin-packing (%.0f%% < %.0f%%)", a.BinPackRatio*100, b.BinPackRatio*100)
+}
+
+func compareTier(a, b Evaluation) (int, string) {
+	if a.TierFit == b.TierFit {
+		return 0, ""
+	}
+	if a.TierFit > b.TierFit {
+		return 1, fmt.Sprintf("preferred pricing tier (%s > %s)", a.PricingTier, b.PricingTier)
+	}
+	return -1, fmt.Sprintf("less preferred pricing tier (%s < %s)", a.PricingTier, b.PricingTier)
+}
+
+func topologyFitRank(requestedGPUs, totalGPUs int64, interconnect Topology) int {
 	if requestedGPUs >= 2 {
 		switch interconnect {
 		case TopologyNVSwitch:
-			return 100
+			return 3
 		case TopologyNVLink:
-			return 70
+			return 2
 		case TopologyPCIe:
-			return 20
+			return 1
 		default:
 			return 0
 		}
 	}
 
+	// Single-GPU pod: prefer PCIe and protect large NVLink/NVSwitch hosts from fragmentation.
 	switch interconnect {
 	case TopologyPCIe:
-		return 100
+		return 3
 	case TopologyNVLink:
 		if totalGPUs >= 8 {
-			return 20
+			return 1
 		}
-		return 40
+		return 2
 	case TopologyNVSwitch:
-		return 10
+		return 0
 	default:
 		return 0
 	}
 }
 
-func binPackScore(usedGPUs, requestedGPUs, totalGPUs int64) float64 {
+func binPackRatio(usedGPUs, requestedGPUs, totalGPUs int64) float64 {
 	if totalGPUs <= 0 {
 		return 0
 	}
-	return clampScore(100.0 * float64(usedGPUs+requestedGPUs) / float64(totalGPUs))
+	return clamp(float64(usedGPUs+requestedGPUs)/float64(totalGPUs), 0, 1)
 }
 
-func pricingTierScore(spotPolicy SpotPolicy, tier PricingTier) float64 {
+func pricingTierRank(spotPolicy SpotPolicy, tier PricingTier) int {
 	switch spotPolicy {
 	case SpotPolicyPreferred:
 		switch tier {
 		case PricingTierSpot:
-			return 100
+			return 3
 		case PricingTierReserved:
-			return 70
+			return 2
 		case PricingTierOnDemand:
-			return 40
+			return 1
 		}
 	case SpotPolicyForbidden:
 		switch tier {
 		case PricingTierReserved:
-			return 100
+			return 2
 		case PricingTierOnDemand:
-			return 60
+			return 1
 		}
 	case SpotPolicyRequired:
 		if tier == PricingTierSpot {
-			return 100
+			return 1
 		}
 	}
 	return 0
 }
 
-func clampScore(v float64) float64 {
-	if v < 0 {
-		return 0
+func clamp(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
 	}
-	if v > 100 {
-		return 100
+	if v > hi {
+		return hi
 	}
 	return v
-}
-
-func combineScore(w scoreWeights, cost, topo, binPack, tier float64) int64 {
-	total := w.cost*cost + w.topology*topo + w.binPack*binPack + w.pricingTier*tier
-	return int64(math.Round(clampScore(total)))
 }

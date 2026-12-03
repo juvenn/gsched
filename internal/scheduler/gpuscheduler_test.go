@@ -296,14 +296,8 @@ func TestScoreAndNormalize(t *testing.T) {
 		})
 
 		got := runScoreCycle(t, pl, pod, []string{"gpu-l4-spot-1", "gpu-l4-od-1", "gpu-h100-od-1"})
-		if got["gpu-l4-spot-1"] != 85 {
-			t.Errorf("gpu-l4-spot-1 score = %d, want 85", got["gpu-l4-spot-1"])
-		}
-		if got["gpu-l4-od-1"] != 67 {
-			t.Errorf("gpu-l4-od-1 score = %d, want 67", got["gpu-l4-od-1"])
-		}
-		if !(got["gpu-l4-spot-1"] > got["gpu-l4-od-1"] && got["gpu-l4-od-1"] > got["gpu-h100-od-1"]) {
-			t.Errorf("unexpected score ordering: %+v", got)
+		if got["gpu-l4-spot-1"] != 100 || got["gpu-l4-od-1"] != 50 || got["gpu-h100-od-1"] != 0 {
+			t.Errorf("unexpected explicit-priority rank scores: %+v (want spot=100, od=50, h100=0)", got)
 		}
 	})
 

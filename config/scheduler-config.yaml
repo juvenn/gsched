@@ -19,4 +19,7 @@ profiles:
       score:
         enabled:
           - name: GPUScheduler
-            weight: 10
+            # Calibrated for explicit-priority [0, 100] rank scores:
+            # 400 max pts dominates LeastAllocated(100)+BalancedAllocation(100)+ImageLocality(100),
+            # while still respecting strong combined soft constraints (PreferNoSchedule 300 + NodeAffinity 200).
+            weight: 4

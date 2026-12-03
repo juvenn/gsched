@@ -26,10 +26,10 @@ profiles:
       score:
         enabled:
           - name: GPUScheduler
-            weight: 10
+            weight: 4
 `
 
-// DefaultProfile returns the default gsched KubeSchedulerProfile (upstream defaults + GPUScheduler weight 10).
+// DefaultProfile returns the default gsched KubeSchedulerProfile (upstream defaults + GPUScheduler weight 4).
 func DefaultProfile() (*config.KubeSchedulerProfile, error) {
 	obj, _, err := scheme.Codecs.UniversalDecoder().Decode([]byte(defaultSchedulerConfigYAML), nil, nil)
 	if err != nil {
